@@ -9,6 +9,8 @@
 
 </div>
 
+We will continue to update this repository with additional code and documentation.
+
 ## Overview
 
 SEGA3D combines offline segmentation candidates, language-conditioned selection, and loopback verification for 3D vision-language segmentation. This repository provides the core model components, ScanRefer training and evaluation, and reasoning segmentation on Reason3D.
