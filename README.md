@@ -157,9 +157,3 @@ Replace the checkpoint path with your trained nv3 weights. Training outputs are 
 ## Code structure
 
 The central registration table is [lavis/sega3d_registry.py](lavis/sega3d_registry.py). See [component registration and configuration](docs/code_structure.md) for model, dataset, and task names, their registration locations, and the configuration-to-code lookup flow.
-
-## Acknowledgements
-
-Supported by Shanghai Artificial Intelligence Laboratory.
-
-Our implementation builds on the upstream project credited in [third-party notices](THIRD_PARTY_NOTICES.md), [LAVIS](https://github.com/salesforce/LAVIS), and [Pointcept](https://github.com/Pointcept/Pointcept). We thank the authors for sharing their work. See [third-party notices](THIRD_PARTY_NOTICES.md) and [licenses](licenses/) for the included license texts.

@@ -24,7 +24,7 @@ import glob
 import random
 import scipy.ndimage as ndimage
 from scipy import interpolate
-from scipy.spatial.distance import cdist # (这个在 `elastic` 里好像没用，但你之前的脚本里有，以防万一)
+from scipy.spatial.distance import cdist
 from torch_scatter import scatter_mean
 from lavis.datasets.datasets.scannet200_constants import CLASS_LABELS_200,VALID_CLASS_IDS_200
 
@@ -61,25 +61,20 @@ class SEGA3DScanReferDataset(BaseDataset):
         self.annotation = new_annotation
         self.sp_filenames = self.get_sp_filenames()
         
-        #=====================================================================
-        # (新增) 建立 scene_id -> 文件路径的映射，避免 __getitem__ 里 for 循环
+        # Index scene files once for lookup in __getitem__.
         self.sp_map = {}
         for p in self.sp_filenames:
-            # 这里的 scene_id 提取按你文件命名来（与 self.annotation 里的 "scene_id" 对齐）
-            # 例如 xxx/{scene_id}_refer.pth
+            # Scene files follow the pattern {scene_id}_refer.pth.
             sid = osp.basename(p).replace('_refer.pth', '')
             self.sp_map[sid] = p
 
-        #=====================================================================
         self.short_question_list = QUESTION_LIST
         self.answer_list = ANSWER_LIST
         self.with_elastic = True
         self.aug = True     
-        # ===== 新增：instance meta 文件目录与映射 =====
-        # 你把 instance 文件放到哪个目录，就把这里改成对应路径
-        # 推荐目录类似：pts_root/scannetv2/{prefix}_instmeta/
+        # Index instance metadata by scene.
         self.inst_dir = osp.join(self.pts_root, "scannetv2", f"{self.prefix}_instance")
-        print(f"[INFO] 将从此目录加载 instance meta: {self.inst_dir}")
+        print(f"[INFO] Loading instance metadata from {self.inst_dir}")
 
         self.inst_filenames = sorted(glob.glob(osp.join(self.inst_dir, "*.*")))
         assert len(self.inst_filenames) > 0, f"Empty instmeta dir: {self.inst_dir}"
@@ -91,22 +86,19 @@ class SEGA3DScanReferDataset(BaseDataset):
             if m:
                 sid = m.group(1)
             else:
-                # fallback：按你命名可能是 {scene_id}_instmeta.pt / {scene_id}_instance.pth
+                # Accept alternative metadata filenames.
                 sid = base.replace("_instmeta.pt", "").replace("_instance.pt", "").replace("_instance.pth", "")
             self.inst_map[sid] = p
-        # ============================================
         self.gt_prob = 0.3 if self.training else 0.0
         self.use_prediction = True
 
         self.copy_paste_prob = 0.5 if self.training else 0.0
         self.tem = 0
         self.tem2 = 0
-        # ================================
         # rescue pseudo-instance configs
-        # ================================
-        self.enable_rescue_candidates = False   # 旧逻辑彻底关掉
+        self.enable_rescue_candidates = False
 
-        # 新：独立 rescue bank
+        # Separate candidate bank for recovery
         self.enable_rescue_bank = True
         self.rescue_anchor_topk = 4
         self.rescue_score_thresh = 0.10
@@ -114,7 +106,7 @@ class SEGA3DScanReferDataset(BaseDataset):
         self.rescue_min_points = 80
         self.rescue_max_points_ratio = 0.12
 
-        self.rescue_dilate_scales = (1.15, 1.35)   # 两个尺度即可
+        self.rescue_dilate_scales = (1.15, 1.35)
         self.rescue_use_same_class_union = True
         self.rescue_union_topk = 1
         self.rescue_union_max_dist_ratio = 1.25
@@ -127,39 +119,35 @@ class SEGA3DScanReferDataset(BaseDataset):
         self.dump_dataset_debug_path = "outputs/dataset_stats_rank{rank}.jsonl"
 
 
-        # ===== 实验三：v2 + 200 并集 =====
+        # Merge ScanNet20 and ScanNet200 predictions.
         self.use_prediction = True
 
-        # 两个候选源
         self.pred_root_v2 = candidate_cfg.get("scannet20", osp.join(pts_root, "candidates", "scannet20"))
         self.pred_root_200 = candidate_cfg.get("scannet200", osp.join(pts_root, "candidates", "scannet200"))
 
-        # 是否启用并集
         self.use_merged_prediction = True
 
-        # 200 侧必须过白名单
+        # Apply the category whitelist only to ScanNet200.
         self.pred_whitelist_txt = candidate_cfg.get("whitelist", osp.join(pts_root, "candidates", "whitelist_standard.txt"))
         self.enforce_pred_whitelist = True
         self.strict_pred_whitelist = False
         self._pred_missing_whitelist_printed = False
 
-        # merge 去重参数
+        # IoU threshold for removing duplicate candidates
         self.pred_merge_dedup_iou = 0.98
 
-        # debug 只打前两次
         self._pred_debug_count = 0
         self._pred_debug_max = 2
         self._pred_whitelist_init_printed = False
 
-        # 读白名单名字
         self.pred_whitelist_names = self._load_pred_whitelist_names(self.pred_whitelist_txt)
 
-        # 这两个在第一次真正读到 pred_classes 时再自动确定
+        # Infer the label space from the first set of predicted classes.
         self.pred_id_space = None          # "contig" or "raw"
         self.pred_label2id = None
         self.pred_whitelist_ids = None
 
-        # 名字别名：解决 txt 名字和 ScanNet200 官方名字不一致
+        # Map alternative category names to ScanNet200 labels.
         self.pred_name_alias = {
             "computer_tower": "computer tower",
             "paper_towel_dispenser": "paper towel dispenser",
@@ -168,7 +156,7 @@ class SEGA3DScanReferDataset(BaseDataset):
             "toilet_paper_dispenser": "toilet paper dispenser",
             "storage_bin": "storage bin",
 
-            # 下面这些是近似映射
+            # Approximate category matches
             "night_lamp": "lamp",
             "organizer_shelf": "storage organizer",
             "shoe_rack": "rack",
@@ -176,8 +164,6 @@ class SEGA3DScanReferDataset(BaseDataset):
             "rug": "mat",
         }
 
-
-        
     def _normalize_label_name(self, s: str) -> str:
         return s.strip().lower().replace("_", " ")
     
@@ -185,7 +171,7 @@ class SEGA3DScanReferDataset(BaseDataset):
         u = set(np.unique(class_ids_np).tolist())
 
         contig_ids = set(range(len(CLASS_LABELS_200)))   # 0..199
-        raw_ids = set(VALID_CLASS_IDS_200)               # 官方 raw id
+        raw_ids = set(VALID_CLASS_IDS_200)  # Original ScanNet IDs
 
         if len(u) == 0:
             raise ValueError("[WHITELIST] empty pred_classes")
@@ -212,9 +198,7 @@ class SEGA3DScanReferDataset(BaseDataset):
             return {name: raw_id for name, raw_id in zip(names, VALID_CLASS_IDS_200)}
 
         raise ValueError(f"[WHITELIST] unknown id_space: {id_space}")
-    
 
-    
     def get_sp_filenames(self):
         filenames = glob.glob(osp.join(self.pts_root, 'scannetv2', self.prefix, '*' + '_refer.pth'))
         assert len(filenames) > 0, 'Empty dataset.'
@@ -226,17 +210,15 @@ class SEGA3DScanReferDataset(BaseDataset):
         
         data = torch.load(filename)
 
-        # 兼容 tuple / list / dict 三种保存方式
         if isinstance(data, (list, tuple)):
             if self.with_label:
-                # 你现在的保存格式： (xyz, rgb, superpoint, sem_labels, instance_labels)
+                # Tuple fields are xyz, rgb, superpoint, semantic labels and instance labels.
                 xyz, rgb, superpoint, sem_labels, instance_labels = data
             else:
                 xyz, rgb, superpoint = data
                 sem_labels = np.zeros(xyz.shape[0], dtype=np.float32)
                 instance_labels = np.zeros(xyz.shape[0], dtype=np.float32)
         elif isinstance(data, dict):
-            # 如果后面你想改成 dict 存，这里也可以兼容
             xyz = data["xyz"]
             rgb = data["rgb"]
             superpoint = data["superpoint"]
@@ -245,7 +227,7 @@ class SEGA3DScanReferDataset(BaseDataset):
         else:
             raise TypeError(f"Unrecognized refer file format: {type(data)} in {filename}")
 
-        # 统一转成 numpy，方便后面 data_aug / elastic 继续用 numpy 写法
+        # Convert to NumPy for point cloud augmentation.
         if torch.is_tensor(xyz):
             xyz = xyz.cpu().numpy()
         if torch.is_tensor(rgb):
@@ -258,11 +240,10 @@ class SEGA3DScanReferDataset(BaseDataset):
             instance_labels = instance_labels.cpu().numpy()
         return xyz, rgb, superpoint, sem_labels, instance_labels
 
-    #备份
     def transform_train(self, xyz, rgb, superpoint, semantic_label, instance_label, desc=None, camera=None):
         xyz_world = xyz.copy()
 
-        # 方向词检测（你已经有 _is_view_dependent）
+        # Check for view-dependent expressions before flipping or rotating the scene.
         view_dep = self._is_view_dependent(desc) if desc is not None else False
 
         if self.aug:
@@ -273,7 +254,7 @@ class SEGA3DScanReferDataset(BaseDataset):
             xyz_middle = xyz.copy()
             m = np.eye(3, dtype=np.float32)
 
-        # === camera 同步到增强坐标系（和 xyz_middle 同坐标）===
+        # Transform the camera and points in the same coordinate frame.
         cam_pos = np.zeros((3,), dtype=np.float32)
         cam_lookat = np.zeros((3,), dtype=np.float32)
         cam_dir = np.zeros((3,), dtype=np.float32)
@@ -283,7 +264,7 @@ class SEGA3DScanReferDataset(BaseDataset):
             pos = np.array(camera["position"], dtype=np.float32)
             lookat = np.array(camera["lookat"], dtype=np.float32)
 
-            # 关键：与 xyz 同样右乘 m
+            # Apply the same right multiplication as for the point coordinates.
             cam_pos = pos @ m
             cam_lookat = lookat @ m
 
@@ -291,7 +272,6 @@ class SEGA3DScanReferDataset(BaseDataset):
             cam_dir = d / (np.linalg.norm(d) + 1e-6)
             cam_valid = True
 
-        # === 你原来的后续逻辑不动 ===
         rgb += np.random.randn(3) * 0.1
         xyz = xyz_middle * 50
         if self.with_elastic:
@@ -314,7 +294,6 @@ class SEGA3DScanReferDataset(BaseDataset):
 
         xyz_world = xyz_world[valid_idxs]
 
-        # 额外把 camera/增强信息返回
         return (xyz, xyz_middle, rgb, superpoint, semantic_label, instance_label,
                 uniq_sp_ids, xyz_world, orig_idx_keep,
                 cam_pos, cam_lookat, cam_dir, cam_valid, view_dep)
@@ -322,9 +301,9 @@ class SEGA3DScanReferDataset(BaseDataset):
     def transform_test(self, xyz, rgb, superpoint, semantic_label, instance_label, camera=None, desc=None):
         xyz_world = xyz.copy()
 
-        xyz_middle = xyz  # 与 camera 同坐标系（原始 scan 坐标）
+        xyz_middle = xyz  # Original scan coordinates
 
-        # ====== camera（eval 无增强，直接用原值）======
+        # Use the original camera pose at evaluation time.
         cam_pos = np.zeros((3,), np.float32)
         cam_lookat = np.zeros((3,), np.float32)
         cam_dir = np.zeros((3,), np.float32)
@@ -339,7 +318,6 @@ class SEGA3DScanReferDataset(BaseDataset):
             d = cam_lookat - cam_pos
             cam_dir = d / (np.linalg.norm(d) + 1e-6)
             cam_valid = True
-        # ============================================
 
         xyz = xyz_middle * 50
         xyz -= xyz.min(0)
@@ -448,26 +426,21 @@ class SEGA3DScanReferDataset(BaseDataset):
 
     def __getitem__(self, index: int) -> Tuple:
         
-        # -------------------------------------------------------
-        # 1. 基础文本与标注信息准备
-        # -------------------------------------------------------
+        # Prepare the question and annotations.
         data = self.annotation[index]
         scan_id = data["scene_id"]
         object_id = int(data["object_id"])
         ann_id = int(data["ann_id"])
         camera = data["camera"]        
-        # 文本处理 (完全保留原逻辑)
+        # Process the referring expression.
         description = self.text_processor(data["description"])
         question_template = random.choice(self.short_question_list)
         question = question_template.format(description=description)
         obj_cat = data["object_name"]
         
-        # 答案生成 (完全保留原逻辑)
         answers = [random.choice(self.answer_list)]
 
-        # -------------------------------------------------------
-        # 2. 加载原始点云数据 (作为基准)
-        # -------------------------------------------------------
+        # Load the uncropped scene.
         sp_filename = self.sp_map.get(scan_id)
         if sp_filename is None:
              sp_filename = os.path.join(self.pts_root, "scannetv2", self.prefix, f"{scan_id}_refer.pth")
@@ -475,12 +448,9 @@ class SEGA3DScanReferDataset(BaseDataset):
                  raise FileNotFoundError(f"Missing refer file for {scan_id}")
 
         # data_loaded: (xyz, rgb, superpoint, sem_labels, instance_labels)
-        # 注意：这里的 xyz 是原始未裁剪的，RGB 是原始颜色
         data_loaded = self.load(sp_filename)
         
-        # -------------------------------------------------------
-        # 3. 检查模式：是使用 Pointcept 预测数据，还是使用 GT？
-        # -------------------------------------------------------
+        # Select the source of instance masks.
         use_prediction_global = getattr(self, "use_prediction", False)
         pred_filename_v2 = os.path.join(self.pred_root_v2, f"{scan_id}.pt") if use_prediction_global else None
         pred_filename_200 = os.path.join(self.pred_root_200, f"{scan_id}.pt") if use_prediction_global else None
@@ -493,29 +463,24 @@ class SEGA3DScanReferDataset(BaseDataset):
                                           (pred_filename_200, has_pred_200)] if not exists]
             raise FileNotFoundError(f"Missing predicted candidate banks for {scan_id}: {missing}")
 
-        # 默认模式
         mode_switch = "gt"
 
         if use_prediction_global and has_any_pred:
             if self.training:
-                # 训练时：掷骰子
+                # Sample the mask source during training.
                 if random.random() < self.gt_prob:
-                    mode_switch = "gt"   # 强制用 GT
+                    mode_switch = "gt"
                 else:
-                    mode_switch = "pred" # 用 Pointcept 预测
+                    mode_switch = "pred"
             else:
-                # 测试时：强制用 Pred (模拟真实场景)
+                # Use predictions at evaluation time when available.
                 mode_switch = "pred"
         else:
-            # 如果没开预测或者没文件，只能用 GT
             mode_switch = "gt"
         is_pred_mode = (mode_switch == "pred")
 
 
-        # -------------------------------------------------------
-        # 4. 执行 Transform (核心步骤：裁剪 + 增强)
-        # -------------------------------------------------------
-        # 无论哪种模式，都必须经过这一步来获得 xyz_middle (归一化坐标) 和 mask
+        # Apply the same crop and augmentation pipeline to both sources.
 
         if self.training:
             data_trans = self.transform_train(*data_loaded, desc=data["description"], camera=camera)
@@ -525,11 +490,8 @@ class SEGA3DScanReferDataset(BaseDataset):
             data_trans = self.transform_test(*data_loaded, camera=camera, desc=data["description"])
             (xyz, xyz_middle, feat, superpoint_aug, semantic_label, instance_label, uniq_sp_ids_full, xyz_world, orig_idx_keep,
             cam_pos, cam_lookat, cam_dir, cam_valid, view_dep) = data_trans
-            # 测试阶段如果暂时不用 viewpoint，可置零；或用未增强的原 camera（推荐置零+cam_valid=0）
 
-        # -------------------------------------------------------
-        # 4.5 当前 target 语义类的 unique / multiple 统计
-        # -------------------------------------------------------
+        # Count instances of the target class in the current scene.
         sem_inst_info = self.get_semantic_instance_info(
             semantic_label=semantic_label,
             instance_label=instance_label,
@@ -541,10 +503,7 @@ class SEGA3DScanReferDataset(BaseDataset):
         is_unique_sem = sem_inst_info["is_unique_sem"]
         is_multiple_sem = sem_inst_info["is_multiple_sem"]
         target_valid_for_sem_count = sem_inst_info["target_valid"]
-        # -------------------------------------------------------
-        # 5. 准备实例级数据 (CSR / BBox / Ref Labels)
-        # -------------------------------------------------------
-        # 声明变量
+        # Prepare instance indices, bounding boxes and reference labels.
         inst2p_offsets_full = None
         inst2p_indices_full = None
         inst_bbox_full = None
@@ -566,14 +525,14 @@ class SEGA3DScanReferDataset(BaseDataset):
                 masks_v2, classes_v2, scores_v2 = self._load_pred_candidates_from_pt(
                     pred_filename_v2,
                     orig_idx_keep,
-                    apply_whitelist=False,   # v2 侧先不套 200 白名单
+                    apply_whitelist=False,  # Keep all ScanNet20 classes.
                 )
 
             if has_pred_200:
                 masks_200, classes_200, scores_200 = self._load_pred_candidates_from_pt(
                     pred_filename_200,
                     orig_idx_keep,
-                    apply_whitelist=True,    # 200 侧必须过白名单
+                    apply_whitelist=True,  # Apply the category whitelist only to ScanNet200.
                 )
 
             final_masks, inst_sem_mode_full, inst_scores_full, num_drop_dup = \
@@ -591,7 +550,7 @@ class SEGA3DScanReferDataset(BaseDataset):
 
             inst_masks_list_np, inst_bbox_list_np, inst_sem_mode_list_np, num_rescue_added = \
                 self._append_rescue_candidates_pred(
-                    xyz_middle,                 # 不要传 xyz_world，这里必须和 bbox 同坐标系
+                    xyz_middle,  # Use the same coordinate frame as the bounding boxes.
                     inst_masks_list_np,
                     inst_bbox_list_np,
                     inst_sem_mode_list_np,
@@ -607,20 +566,17 @@ class SEGA3DScanReferDataset(BaseDataset):
                 inst_sem_mode_full = np.zeros((0,), dtype=np.int64)
                 num_rescue_added = 0
 
-
-
-            # 4. 生成 CSR (必须在 rescue 之后做)
+            # Build CSR indices after finalizing the candidate set.
             inst2p_offsets_full, inst2p_indices_full = self.mask_to_csr_overlapping(final_masks, xyz.shape[0])
             inst2p_offsets_full = torch.from_numpy(inst2p_offsets_full).long()
             inst2p_indices_full = torch.from_numpy(inst2p_indices_full).long()
 
-            # 5. bbox 也用 rescue 后的
             inst_bbox_full = torch.from_numpy(inst_bbox_np).float()
 
             assert final_masks.shape[1] == xyz_middle.shape[0], \
                 f"final_masks N={final_masks.shape[1]} != xyz_middle N={xyz_middle.shape[0]}"
 
-            # 6. 计算 Ref Labels (目标匹配) —— 注意这里已经是 rescue 后的候选池
+            # Match the final candidates to the target.
             num_pred = final_masks.shape[0]
             inst_ref_labels = torch.zeros(num_pred, dtype=torch.float32)
 
@@ -638,25 +594,18 @@ class SEGA3DScanReferDataset(BaseDataset):
                 if best_iou > 0.25:
                     inst_ref_labels[best_idx] = 1.0
 
-            # 7. 准备其他 Collater 需要的数据
             inst_masks = torch.from_numpy(final_masks).float()
             inst_class_ids = torch.from_numpy(inst_sem_mode_full).long()
             inst_sem_mode_full = torch.from_numpy(inst_sem_mode_full).long()
 
         else:
-            # ===========================================
-            # 分支 B: 原始 GT 数据 (读取 meta 文件)
-            # ===========================================
+            # Load ground-truth instance metadata.
             inst_filename = self.inst_map.get(scan_id)
             if inst_filename is None:
                 raise FileNotFoundError(f"Missing instmeta file for {scan_id}")
             
-            # 加载原始 meta
-            #off_orig, idx_orig, inst_bbox_full, inst_sem_mode_full = self.load_instmeta(inst_filename)
             off_orig, idx_orig, _, inst_sem_mode_full = self.load_instmeta(inst_filename)
-            # 1. Remap CSR (从全量映射到 Crop)
-            # 这里的逻辑必须严谨，否则 index out of bound
-            # 构建映射表: Orig_Idx -> New_Idx
+            # Remap full-scene CSR indices to the crop.
             max_idx = int(idx_orig.max().item()) if idx_orig.numel() > 0 else -1
             orig2new = torch.full((max_idx + 1,), -1, dtype=torch.long)
             
@@ -665,60 +614,52 @@ class SEGA3DScanReferDataset(BaseDataset):
                 valid_mask = (orig_idx_keep_t <= max_idx)
                 orig2new[orig_idx_keep_t[valid_mask]] = torch.arange(valid_mask.sum(), dtype=torch.long)
             
-            # 调用 Remap 工具函数
             inst2p_offsets_full, inst2p_indices_full = self.remap_csr_indices(off_orig, idx_orig, orig2new)
             
-            # 2. 生成 GT 相关的 Ref Label
+            # Assign reference labels to ground-truth instances.
             num_inst = int(instance_label.max().item()) + 1
 
             inst_ref_labels = torch.zeros(num_inst, dtype=torch.float32)
             if 0 <= object_id < num_inst:
                 inst_ref_labels[object_id] = 1.0
 
-            # [关键修复] 现场用当前 crop+aug 后的 xyz_middle 重算 bbox，确保 bbox 和 coord_float 同坐标系
+            # Recompute boxes in the same augmented coordinate frame as coord_float.
             inst_bbox_full = torch.zeros((num_inst, 6), dtype=torch.float32)
             for i in range(num_inst):
-                pts_i = xyz_middle[instance_label == i]  # xyz_middle/instance_label 都是 numpy
+                pts_i = xyz_middle[instance_label == i]
                 if pts_i.shape[0] > 0:
                     inst_bbox_full[i, :3] = torch.from_numpy(pts_i.min(axis=0)).float()
                     inst_bbox_full[i, 3:] = torch.from_numpy(pts_i.max(axis=0)).float()
 
-            # （可选但强烈建议）把 inst_sem_mode_full 也裁到 num_inst，避免后面维度不一致
+            # Align semantic labels with the retained instances.
             if torch.is_tensor(inst_sem_mode_full) and inst_sem_mode_full.numel() >= num_inst:
                 inst_sem_mode_full = inst_sem_mode_full[:num_inst]
                 
-            # 3. 生成 GT Masks (基于 Superpoint，用于辅助)
-            # 注意：GT 模式下 inst_masks 通常是下采样后的，或者全量的，视你原逻辑而定
-            # 这里保持你原来的做法：基于 Superpoint 生成
+            # Build superpoint masks for auxiliary supervision.
             num_sp = int(superpoint_aug.max().item()) + 1
             inst_masks = torch.zeros(num_inst, num_sp, dtype=torch.float32)
             inst_masks[instance_label, superpoint_aug] = 1.0
             target_quality = 1.0
-            # 4. 生成 Class IDs
+            # Assign one class per instance.
             inst_class_ids = torch.full((num_inst,), -1, dtype=torch.long)
             for i in range(num_inst):
                 m = (instance_label == i)
                 if m.any():
-                    # 简单取众数
+                    # Most frequent point label
                     s = semantic_label[m]
                     valid_s = s[s>=0]
                     if valid_s.size > 0: 
-                        # 下面这行保持不变，这里才转成 tensor
                         inst_class_ids[i] = torch.bincount(torch.from_numpy(valid_s).long()).argmax()
 
-        # -------------------------------------------------------
-        # 6. 计算辅助 Loss 需要的 GT Mask (不影响主要流程)
-        # -------------------------------------------------------
-        # [修正] get_ref_mask 需要 Tensor 输入，这里先转一下
+        # Ground-truth masks for auxiliary losses
         instance_label_tensor = torch.from_numpy(instance_label).long()
         superpoint_tensor = torch.from_numpy(superpoint_aug).long()
         
-        # 这里的 gt_pmask 和 object_id 强绑定
+        # The object ID selects the target point mask.
         gt_pmask, gt_spmask = self.get_ref_mask(instance_label_tensor, superpoint_tensor, object_id)
         
-        # 区域 Mask (Box 范围内)
-        # 注意：xyz_middle 还是 numpy，这里要小心操作
-        object_points = xyz_middle[gt_pmask.bool().numpy()] # 转回 numpy 做索引
+        # Region supervision
+        object_points = xyz_middle[gt_pmask.bool().numpy()]
         
         if object_points.shape[0] > 0:
             min_c = object_points.min(axis=0)
@@ -727,22 +668,14 @@ class SEGA3DScanReferDataset(BaseDataset):
 
             size = max_c - min_c
             scene_center = xyz_middle.mean(axis=0) 
-            # 2. 将物体的绝对中心，转换为相对于当前场景中心的偏移量
+            # Express the object center relative to the scene center.
             rel_center = center - scene_center 
-            # 3. 组合成最终的 [相对 cx, 相对 cy, 相对 cz, w, h, l]
-            #target_bbox = torch.from_numpy(np.concatenate([rel_center, size])).float()#改
             target_bbox = torch.from_numpy(np.concatenate([center, size])).float()
 
-            '''
-            dist = np.linalg.norm(max_c - min_c) / 2
-            # 计算距离
-            batch_dist = np.sqrt(((xyz_middle - center)**2).sum(axis=1))
-            region_label = (batch_dist <= 2 * dist)
-            '''
             # obj_mask_np: [N] bool
             obj_mask_np = gt_pmask.bool().numpy()
 
-            # 用 AABB 自适应扩张生成 region（numpy bool）
+            # Adapt the region size by expanding the axis-aligned bounding box.
             region_label = self._compute_region_aabb_adaptive(
                 xyz_middle=xyz_middle,        # numpy [N,3]
                 obj_mask=obj_mask_np,         # numpy [N]
@@ -757,7 +690,6 @@ class SEGA3DScanReferDataset(BaseDataset):
 
             region_label_tensor = torch.from_numpy(region_label)
             gt_pmask_region, gt_spmask_region = self.get_ref_mask_region(region_label_tensor, superpoint_tensor)
-            # region_label 是 numpy bool，转 tensor 传进去
             region_label_tensor = torch.from_numpy(region_label)
             gt_pmask_region, gt_spmask_region = self.get_ref_mask_region(region_label_tensor, superpoint_tensor)
         else:
@@ -773,22 +705,21 @@ class SEGA3DScanReferDataset(BaseDataset):
             'coord_float': torch.from_numpy(xyz_middle).float(),
             'xyz_world': torch.from_numpy(xyz_world).float(),
             'feat': torch.from_numpy(feat).float(),
-            'superpoint': superpoint_tensor, # 已经在上面转成 tensor 了
+            'superpoint': superpoint_tensor,
             'object_id': object_id,
             'gt_pmask': gt_pmask,
             'gt_spmask': gt_spmask,
-            'sp_ref_mask': None, # 占位
+            'sp_ref_mask': None,
             'lang_tokens': None,
             'answers': answers,
             "text_input": question,
             "sp_filename": sp_filename,
             
-            # 注意：原来的顺序里，region 在 filename 后面，obj_cat 在 region 后面
             'gt_pmask_region': gt_pmask_region,
             'gt_spmask_region': gt_spmask_region,
             'obj_cat': obj_cat,
 
-            # ==== 核心实例信息 ====
+            # Instance data
             'inst_masks': inst_masks,           
             'inst_ref_labels': inst_ref_labels, 
             'inst_class_ids': inst_class_ids,   
@@ -848,7 +779,6 @@ class SEGA3DScanReferDataset(BaseDataset):
         is_multiple_sem_list = []
         target_valid_for_sem_count_list = []
 
-        # =================================
 
         for i, data in enumerate(batch):
             try:
@@ -880,7 +810,7 @@ class SEGA3DScanReferDataset(BaseDataset):
                 inst_filename = data['inst_filename']
                 t_qual = data['target_quality']
                 target_bbox = data['target_bbox']
-                # === 新增 camera ===
+                # Camera parameters
                 meta_id = data.get('meta_id', f"{scan_id}|{object_id}|{ann_id}")
                 cam_pos = data.get('cam_pos', torch.zeros(3))
                 cam_lookat = data.get('cam_lookat', torch.zeros(3))
@@ -892,10 +822,7 @@ class SEGA3DScanReferDataset(BaseDataset):
                 is_unique_sem = int(data.get('is_unique_sem', 0))
                 is_multiple_sem = int(data.get('is_multiple_sem', 0))
                 target_valid_for_sem_count = int(data.get('target_valid_for_sem_count', 0))
-                # =======================================================
-                # 统计：当前样本是否没有 tgt_idx
-                # 规则：inst_ref_labels 全 0 => 没有 tgt_idx
-                # =======================================================
+                # All-zero reference labels indicate that no candidate matches the target.
                 if torch.is_tensor(inst_ref_labels_b):
                     has_tgt_idx = bool((inst_ref_labels_b > 0.5).any().item())
                 else:
@@ -907,11 +834,11 @@ class SEGA3DScanReferDataset(BaseDataset):
                 meta_id_list_for_stat.append(meta_id)
                 rescue_added_list.append(int(data.get("num_rescue_added", 0)))
             except ValueError:
-                print("[FATAL ERROR] collater 和 __getitem__ 返回值数量不匹配!")
+                print("[FATAL ERROR] Mismatched field counts in collater and __getitem__.")
                 print("data.keys() =", data.keys())
                 raise
             
-            # 1) superpoint 偏移（点云那条原逻辑）
+            # Offset superpoint IDs across scenes in the batch.
             superpoint = src_superpoint + superpoint_bias
             superpoint_bias = superpoint.max().item() + 1
             batch_offsets.append(superpoint_bias)
@@ -973,25 +900,17 @@ class SEGA3DScanReferDataset(BaseDataset):
 
             target_bboxes_list.append(target_bbox)
 
-            # =======================================================
-            # >>> [修改] 统计逻辑：使用 inst_sem_mode_full (全量数据)
-            # =======================================================
-            # inst_sem_mode_full: [I] 包含该场景文件中所有实例的语义类别，不受 crop 影响
+            # Count instance classes across the full scene before cropping.
             if inst_sem_mode_full is not None:
-                # 1. 确保在 CPU 上并转为 numpy (如果它还不是的话)
                 if torch.is_tensor(inst_sem_mode_full):
                     full_sem_ids = inst_sem_mode_full.cpu().numpy()
                 else:
                     full_sem_ids = inst_sem_mode_full
                 
-                # 2. 过滤掉无效值 (通常 -1 或 255 代表 ignore)
-                # 注意：ScanNet 训练数据通常是 0-19，但也可能有 -1
+                # Exclude ignored labels.
                 valid_ids = full_sem_ids[full_sem_ids >= 0] 
                 
-                # 3. 更新到全局集合
                 global_unique_class_ids.update(valid_ids.tolist())
-
-        
 
         batch_offsets = torch.tensor(batch_offsets, dtype=torch.int)
         point_offsets = torch.tensor(point_offsets, dtype=torch.int)
@@ -1008,14 +927,12 @@ class SEGA3DScanReferDataset(BaseDataset):
 
         spatial_shape = np.clip((coords.max(0)[0][1:] + 1).numpy(), 128, None)
         voxel_coords, p2v_map, v2p_map = pointgroup_ops.voxelization_idx(coords, len(batch), self.mode)
-        # =======================================================
-        # [DEBUG] 统计当前 batch 里没有 tgt_idx 的比例
-        # =======================================================
+        # Fraction of samples without a target candidate
         num_batch = len(no_tgt_flags)
         num_no_tgt = int(sum(no_tgt_flags))
         ratio_no_tgt = num_no_tgt / max(num_batch, 1)
 
-        # 同时看看这批 no_tgt 的 best_iou(target_quality) 平均有多低
+        # Mean best IoU for unmatched samples
         no_tgt_best_ious = [best_iou_list[k] for k, flag in enumerate(no_tgt_flags) if flag]
         mean_no_tgt_best_iou = sum(no_tgt_best_ious) / max(len(no_tgt_best_ious), 1)
 
@@ -1078,12 +995,12 @@ class SEGA3DScanReferDataset(BaseDataset):
             'lang_masks': None,
             'n_answers': torch.LongTensor(n_answers),
             'sp_filenames': sp_filename_list,
-            'coord_float': coords_float,      # 你如果之前没返回，可以顺手加上
-            'xyz_world': xyz_world,           # <--- 新增：给后面可视化用
-            # ==== 新增：实例级信息（保持 list，不拼成大 tensor） ====
-            'inst_masks': inst_masks_list,            # list 长度 B，每个 [N_inst_b, N_sp_b]
-            'inst_ref_labels': inst_ref_labels_list,  # list 长度 B，每个 [N_inst_b]
-            'inst_class_ids': inst_class_ids_list,     # list 长度 B，每个 [N_inst_b]  <-- 新增
+            'coord_float': coords_float,
+            'xyz_world': xyz_world,
+            # Keep variable-length instance data in per-scene lists.
+            'inst_masks': inst_masks_list,  # [N_inst_b, N_sp_b] per scene
+            'inst_ref_labels': inst_ref_labels_list,  # [N_inst_b] per scene
+            'inst_class_ids': inst_class_ids_list,  # [N_inst_b] per scene
             'inst2p_offsets_full': inst2p_offsets_full_list,
             'inst2p_indices_full': inst2p_indices_full_list,
             'inst_bbox_full': inst_bbox_full_list,
@@ -1111,9 +1028,9 @@ class SEGA3DScanReferDataset(BaseDataset):
         return len(self.annotation)
 
     def load_instmeta(self, filename: str):
-        """
-        读取离线 instance 文件，返回 (inst2p_offsets, inst2p_indices, inst_bbox, inst_sem_mode)
-        兼容 dict 或 tuple/list
+        """Read instance offsets, point indices, boxes and dominant classes.
+
+        Accept a dictionary or a positional tuple or list.
         """
         meta = torch.load(filename, map_location="cpu")
 
@@ -1123,7 +1040,6 @@ class SEGA3DScanReferDataset(BaseDataset):
             inst_bbox = meta.get("inst_bbox", None)
             inst_sem_mode = meta.get("inst_sem_mode", None)
         elif isinstance(meta, (list, tuple)):
-            # 你如果存成 tuple，就按你实际顺序写，这里给一个常见顺序：
             # (inst2p_offsets, inst2p_indices, inst_bbox, inst_sem_mode)
             inst2p_offsets, inst2p_indices = meta[0], meta[1]
             inst_bbox = meta[2] if len(meta) > 2 else None
@@ -1131,7 +1047,6 @@ class SEGA3DScanReferDataset(BaseDataset):
         else:
             raise TypeError(f"Unrecognized instmeta format: {type(meta)} in {filename}")
 
-        # 统一成 torch tensor
         if not torch.is_tensor(inst2p_offsets):
             inst2p_offsets = torch.as_tensor(inst2p_offsets, dtype=torch.long)
         else:
@@ -1154,25 +1069,18 @@ class SEGA3DScanReferDataset(BaseDataset):
 
         return inst2p_offsets, inst2p_indices, inst_bbox, inst_sem_mode
 
-
-
-    # =================================================================
-    # [新增工具 1] 将重叠 Mask 转换为 CSR 格式 (允许重复索引)
-    # =================================================================
+    # Encode overlapping masks as CSR with repeated point indices.
     
     def mask_to_csr_overlapping(self, masks, num_points):
-        """
-        输入: masks [M, N] (Bool or 0/1, CPU numpy)
-        输出: offsets [M+1], indices [Sum_of_valid_points]
-        说明: 即使点被多个实例共享，scatter_mean 也能正常工作。
+        """Encode M point masks as M + 1 offsets and a flat array of point indices.
+
+        Shared points appear in the index range of each matching instance.
         """
         indices_list = []
         offsets = [0]
         
         M = masks.shape[0]
         for i in range(M):
-            # 找到第 i 个实例包含的所有点索引
-            # masks[i] 是一个布尔数组
             pts_idx = np.nonzero(masks[i])[0] 
             indices_list.append(pts_idx)
             offsets.append(offsets[-1] + len(pts_idx))
@@ -1186,10 +1094,9 @@ class SEGA3DScanReferDataset(BaseDataset):
         return offsets, indices
 
     def compute_bbox_from_mask(self, masks: np.ndarray, xyz: np.ndarray) -> np.ndarray:
-        """
-        masks: [M, N] bool/0-1
-        xyz:   [N, 3] (必须与 coord_float 同坐标系)
-        return: [M, 6] = [cx, cy, cz, sx, sy, sz]
+        """Compute [cx, cy, cz, sx, sy, sz] for each mask in the coord_float frame.
+
+        The masks have shape [M, N] and the coordinates have shape [N, 3].
         """
         M = masks.shape[0]
         bbox = np.zeros((M, 6), dtype=np.float32)
@@ -1205,14 +1112,8 @@ class SEGA3DScanReferDataset(BaseDataset):
             bbox[i, :3] = center
             bbox[i, 3:] = size
         return bbox
-    # =====================================================================
-    # [工具 3] GT 模式下的 CSR 索引重映射 (Remap)
-    # =====================================================================
     def remap_csr_indices(self, offsets_orig, indices_orig, orig2new_map):
-        """
-        将全量点云的 CSR 映射到 Crop 后的点云 CSR
-        """
-        # 转 CPU 计算
+        """Remap full-scene CSR point indices to the cropped point cloud."""
         offsets_orig = offsets_orig.cpu().numpy()
         indices_orig = indices_orig.cpu().numpy()
         orig2new_map = orig2new_map.cpu().numpy()
@@ -1223,11 +1124,11 @@ class SEGA3DScanReferDataset(BaseDataset):
         
         for i in range(I):
             s, e = offsets_orig[i], offsets_orig[i+1]
-            pts = indices_orig[s:e] # 原始点索引
+            pts = indices_orig[s:e]  # Original point indices
             
-            # 1. 过滤掉被 Crop 删除的点 (在 map 中为 -1 的)
+            # A mapping of -1 marks points removed by cropping.
             valid_pts = pts[(pts >= 0) & (pts < len(orig2new_map))]
-            new_pts_idx = orig2new_map[valid_pts] # 获取新索引
+            new_pts_idx = orig2new_map[valid_pts]
             new_pts_idx = new_pts_idx[new_pts_idx >= 0]
             
             new_indices_list.append(new_pts_idx)
@@ -1252,15 +1153,13 @@ class SEGA3DScanReferDataset(BaseDataset):
         obj_mask: np.ndarray,     # [N] bool numpy (gt_pmask)
         min_c: np.ndarray,        # [3]
         max_c: np.ndarray,        # [3]
-        frac_min: float = 0.05,   # region 至少占 5% 点
-        frac_max: float = 0.60,   # region 最多占 60% 点
+        frac_min: float = 0.05,  # Minimum fraction of scene points
+        frac_max: float = 0.60,  # Maximum fraction of scene points
         expand_init: float = 0.25,
         max_iter: int = 8,
-        hard_max: float = 0.85,   # 仍然太大就退化成 obj
+        hard_max: float = 0.85,  # Fall back to the object mask if the region is too large.
     ) -> np.ndarray:
-        """
-        用“扩张 bbox”的方式构造 region GT，并自适应控制 region 占比，避免 region_pos≈1 或 ≈0。
-        """
+        """Expand the target box adaptively to control the fraction of points in the region."""
         assert xyz_middle.ndim == 2 and xyz_middle.shape[1] == 3
         assert obj_mask.ndim == 1 and obj_mask.shape[0] == xyz_middle.shape[0]
 
@@ -1276,7 +1175,7 @@ class SEGA3DScanReferDataset(BaseDataset):
             hi = max_c + expand * size
             region = np.all((xyz_middle >= lo) & (xyz_middle <= hi), axis=1)
 
-            # 保证目标点一定为正（不会 miss_obj）
+            # Always include all target points.
             region = np.logical_or(region, obj_mask)
 
             frac = float(region.mean())
@@ -1287,7 +1186,7 @@ class SEGA3DScanReferDataset(BaseDataset):
             else:
                 break
 
-        # 兜底：若目标本身太大导致 region 仍然接近全场景，则退化为 obj（至少给 LOC 提供区分度）
+        # Use the object mask if the region covers too much of the scene.
         if frac is not None and frac > hard_max:
             region = obj_mask.copy()
 
@@ -1338,9 +1237,7 @@ class SEGA3DScanReferDataset(BaseDataset):
             center_i = bbox_i[:3].copy()
             size_i = bbox_i[3:6].copy()
 
-            # ------------------------
             # A. dilate rescue
-            # ------------------------
             if self.rescue_mode in ["dilate", "dilate_union"]:
                 size_new = size_i * self.rescue_dilate_scale
                 mask_new = self._mask_from_center_size(xyz_world_crop, center_i, size_new)
@@ -1353,9 +1250,7 @@ class SEGA3DScanReferDataset(BaseDataset):
                         new_sem.append(inst_sem_mode_list[i] if len(inst_sem_mode_list) > i else -1)
                         num_added += 1
 
-            # ------------------------
             # B. nearest union rescue
-            # ------------------------
             if self.rescue_mode == "dilate_union" and len(inst_bbox_list) > 1:
                 dist = np.linalg.norm(centers - center_i[None, :], axis=1)
                 dist[i] = 1e9
@@ -1467,16 +1362,16 @@ class SEGA3DScanReferDataset(BaseDataset):
         else:
             pt_scores = np.ones((pt_classes.shape[0],), dtype=np.float32)
 
-        # crop 到当前样本
+        # Restrict predictions to the crop.
         cropped_masks = pt_masks[:, orig_idx_keep]
 
-        # 去掉 crop 后空实例
+        # Drop masks that are empty after cropping.
         valid_inst = (cropped_masks.sum(axis=1) > 0)
         masks = cropped_masks[valid_inst]
         classes = pt_classes[valid_inst]
         scores = pt_scores[valid_inst]
 
-        # 只对 200 分支做白名单
+        # Filter ScanNet200 classes against the whitelist.
         if apply_whitelist:
             self._ensure_pred_whitelist_ready(classes)
             keep = np.isin(classes.astype(np.int64),
@@ -1518,8 +1413,6 @@ class SEGA3DScanReferDataset(BaseDataset):
             strict=self.strict_pred_whitelist,
         )
 
-        
-    
     def _map_whitelist_names_to_ids(self, names, label2id, strict=False):
         ids = []
         resolved = []
@@ -1528,13 +1421,12 @@ class SEGA3DScanReferDataset(BaseDataset):
         for raw_name in names:
             key = self._normalize_label_name(raw_name)
 
-            # 先直接查
             if key in label2id:
                 ids.append(label2id[key])
                 resolved.append((raw_name, key))
                 continue
 
-            # 再查 alias
+            # Try category aliases after an exact match fails.
             alias = self.pred_name_alias.get(raw_name, None)
             if alias is None:
                 alias = self.pred_name_alias.get(key, None)
@@ -1550,11 +1442,11 @@ class SEGA3DScanReferDataset(BaseDataset):
 
         ids = sorted(set(ids))
 
-        # 只有在严格模式下才报错
+        # In strict mode, reject any unknown category.
         if strict and len(missing) > 0:
             raise KeyError(f"[WHITELIST] names not found in CLASS_LABELS_200: {missing}")
 
-        # 真正危险的是一个都映射不出来
+        # At least one category must resolve in either mode.
         if len(ids) == 0:
             raise ValueError(
                 f"[WHITELIST] no valid whitelist ids mapped. missing={missing}"
@@ -1563,21 +1455,11 @@ class SEGA3DScanReferDataset(BaseDataset):
         return set(ids), resolved, missing
     
     def get_semantic_instance_info(self, semantic_label, instance_label, object_id):
-        """
-        判断当前 target object 所属语义类，在当前 scene/crop 中有几个 GT instance。
+        """Count instances of the target semantic class in the current scene or crop.
 
-        Args:
-            semantic_label: np.ndarray [N], 每个点的语义标签
-            instance_label: np.ndarray [N], 每个点的 instance id
-            object_id: int, target instance id
-
-        Returns:
-            dict:
-                target_sem_id: target 的语义类别 id
-                target_sem_inst_count: 该语义类别下 GT instance 数量
-                is_unique_sem: 是否该语义类只有一个 instance
-                is_multiple_sem: 是否该语义类有多个 instance
-                target_valid: target mask 是否存在
+        The semantic and instance labels are pointwise. The object ID identifies
+        the target instance. Return its class, the instance count for that class,
+        uniqueness flags and whether the target is present.
         """
         sem = np.asarray(semantic_label).astype(np.int64)
         inst = np.asarray(instance_label).astype(np.int64)
@@ -1608,7 +1490,7 @@ class SEGA3DScanReferDataset(BaseDataset):
         vals, cnts = np.unique(target_sem_vals, return_counts=True)
         target_sem_id = int(vals[np.argmax(cnts)])
 
-        # 统计所有 GT instance 的主语义类别
+        # Count ground-truth instances by dominant semantic class.
         same_sem_inst_ids = []
         valid_inst_ids = np.unique(inst)
         valid_inst_ids = valid_inst_ids[valid_inst_ids >= 0]
@@ -1639,8 +1521,6 @@ class SEGA3DScanReferDataset(BaseDataset):
             "target_valid": 1,
         }
 
-        
-    
 QUESTION_LIST = [
     "Use local spatial cues to disambiguate the target object, then output the local cue and segmentation mask: {description}",
     "Resolve the target using relative position and nearby reference objects, then output the local cue and segmentation mask: {description}",

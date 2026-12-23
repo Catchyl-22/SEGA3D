@@ -28,12 +28,8 @@ def lovasz_hinge(logits, labels, pad_mask=None):
       pad_mask: [B, N] Binary mask, 0 for padding, 1 for non-padding
     """
     if pad_mask is not None:
-        # 只保留非 padding 的部分进行计算
-        # 注意：Lovasz 损失通常是在每个样本（mask）上单独计算然后平均，或者在整个 batch 上计算
-        # 这里为了保持和 dice_loss 维度一致的处理逻辑，我们对每个 mask 单独计算
+        # Compute the Lovasz loss per mask, excluding padded points.
         
-        # 为了效率，这里使用这种扁平化处理可能会对 batch 计算不太友好
-        # 但为了准确处理 padding，我们遍历 batch 计算是比较稳妥的方式
         losses = []
         for i in range(logits.shape[0]):
             valid = pad_mask[i].bool()
@@ -59,10 +55,7 @@ def lovasz_hinge(logits, labels, pad_mask=None):
             return torch.tensor(0.0, device=logits.device)
             
     else:
-        # 如果没有 mask，直接对整个 batch 里的每个样本计算
-        # 这里为了简化，假设必须有 pad_mask 传入以过滤无效点，
-        # 如果确实没有 mask，建议 reshape 成 (-1) 统一计算或者沿用上面的循环
-        # 下面是一个简单的 fallback
+        # Without padding, every point contributes to the loss.
         losses = []
         for i in range(logits.shape[0]):
             single_logit = logits[i]
@@ -90,8 +83,6 @@ def get_iou(inputs: torch.Tensor, targets: torch.Tensor, pad_mask: Union[torch.T
     union = targets.sum(-1) + binarized_inputs.sum(-1) - intersection
     score = intersection / (union + 1e-6)
     return score
-
-
 
 def get_iou_prob(inputs: torch.Tensor, targets: torch.Tensor, pad_mask: Union[torch.Tensor, None]=None):
     '''
@@ -161,7 +152,7 @@ def dice_loss(
         inputs = inputs.sigmoid()
     numerator = 2 * (inputs * targets).sum(-1)
     denominator = inputs.sum(-1) + targets.sum(-1)
-    loss = 1 - (numerator + 1) / (denominator + 1)  # why+1？
+    loss = 1 - (numerator + 1) / (denominator + 1)
     return loss.mean()
 
 @torch.jit.script
@@ -294,31 +285,24 @@ class Criterion(nn.Module):
         mask_bce_loss = (mask_bce_raw*pad_masks).sum(-1) / pad_masks.sum(-1)
         mask_bce_loss = mask_bce_loss.mean()
 
-        
-
         mask_dice_loss = dice_loss(pred_masks, tgt_padding.float(), pad_masks)
-        # --- 新增: Lovasz Loss ---
-        # Lovasz hinge 需要 logits 作为输入 (pred_masks 已经是 logits)
+        # Lovasz hinge operates on raw logits.
         mask_lovasz_loss = lovasz_hinge(pred_masks, tgt_padding.float(), pad_masks)
         if isregin :
-            # ============================================================
-            # [新增 1] Weighted BCE（偏 Recall）
-            # ============================================================
+            # Weighted binary cross-entropy
             eps = 1e-6
             valid_cnt = pad_masks.float().sum(-1).clamp_min(1.0)                        # [B]
             pos_cnt = (tgt_padding.float() * pad_masks.float()).sum(-1)                # [B]
             neg_cnt = (valid_cnt - pos_cnt).clamp_min(1.0)                             # [B]
-            pos_w = (neg_cnt / pos_cnt.clamp_min(1.0)).clamp(1.0, 20.0)                # [B] clamp 防爆
+            pos_w = (neg_cnt / pos_cnt.clamp_min(1.0)).clamp(1.0, 20.0)  # Limit the weight when positives are rare.
 
             w = torch.ones_like(tgt_padding.float())                                   # [B,N]
-            w = w + (pos_w[:, None] - 1.0) * (tgt_padding.float() > 0.5).float()       # 只放大正类
+            w = w + (pos_w[:, None] - 1.0) * (tgt_padding.float() > 0.5).float()  # Reweight only the positive class.
 
             mask_wbce_loss = (mask_bce_raw * w * pad_masks.float()).sum(-1) / valid_cnt
             mask_wbce_loss = mask_wbce_loss.mean()
 
-            # ============================================================
-            # [新增 2] Tversky Loss（beta>alpha 更重罚 FN => 提 Recall）
-            # ============================================================
+            # A larger beta penalizes false negatives more heavily.
             alpha = 0.3
             beta  = 0.7
             p = torch.sigmoid(pred_masks)
@@ -336,25 +320,23 @@ class Criterion(nn.Module):
         loss_out['score_loss'] = score_loss
         loss_out['mask_bce_loss'] = mask_bce_loss
         loss_out['mask_dice_loss'] = mask_dice_loss
-        loss_out['mask_lovasz_loss'] = mask_lovasz_loss # 记录到日志
+        loss_out['mask_lovasz_loss'] = mask_lovasz_loss
         if isregin:
             loss_out['mask_wbce_loss'] = mask_wbce_loss
             loss_out['mask_tversky_loss'] = mask_tversky_loss
-            
-
 
         loss = (
             self.loss_weight[0] * mask_bce_loss + 
             self.loss_weight[1] * mask_dice_loss + 
             self.loss_weight[2] * score_loss +
-            self.loss_weight[4] * mask_lovasz_loss # 加入总 loss
+            self.loss_weight[4] * mask_lovasz_loss
         )
         if isregin :
             loss = (
             self.loss_weight[0] * mask_bce_loss + 
             self.loss_weight[1] * mask_dice_loss + 
             self.loss_weight[2] * score_loss +
-            self.loss_weight[4] * mask_lovasz_loss+ # 加入总 loss
+            self.loss_weight[4] * mask_lovasz_loss+
             self.loss_weight[5] * mask_wbce_loss +
             self.loss_weight[6] * mask_tversky_loss
         )
@@ -419,15 +401,14 @@ class Criterion(nn.Module):
         # dice loss
         mask_dice_loss = dice_loss(pred_masks, tgt_padding.float(), pad_masks)
 
-        # --- 新增: Lovasz Loss ---
         mask_lovasz_loss = lovasz_hinge(pred_masks, tgt_padding.float(), pad_masks)
 
-        warmup_epochs = 10  # 你可以根据总 epoch 数调整，通常设为总数的 10%-20%
+        warmup_epochs = 10
         
         if current_epoch is not None and current_epoch < warmup_epochs:
-            lovasz_w = 0.0  # 前期关掉
+            lovasz_w = 0.0  # Disable this loss during warmup.
         else:
-            lovasz_w = self.loss_weight[4]  # 后期使用配置文件的权重 (比如 0.5)
+            lovasz_w = self.loss_weight[4]  # Apply the configured weight after warmup.
         loss_out['score_loss'] = score_loss
         loss_out['mask_bce_loss'] = mask_bce_loss
         loss_out['mask_dice_loss'] = mask_dice_loss
@@ -440,14 +421,14 @@ class Criterion(nn.Module):
                 self.loss_weight[1] * mask_dice_loss +
                 self.loss_weight[2] * score_loss + 
                 self.loss_weight[3] * sample_loss +
-                lovasz_w  * mask_lovasz_loss # 增加 lovasz
+                lovasz_w  * mask_lovasz_loss
             )
         else:   
             loss = (
                 self.loss_weight[0] * mask_bce_loss + 
                 self.loss_weight[1] * mask_dice_loss +
                 self.loss_weight[2] * score_loss +
-                lovasz_w  * mask_lovasz_loss # 增加 lovasz (跳过 index 3)
+                lovasz_w  * mask_lovasz_loss
             )
         if 'aux_outputs' in pred:
             for i, aux_outputs in enumerate(pred['aux_outputs']):
@@ -510,32 +491,27 @@ class Criterion(nn.Module):
         # dice loss
         mask_dice_loss = dice_loss(pred_masks, tgt_padding.float(), pad_masks)
 
-        # --- 新增: Lovasz Loss ---
         mask_lovasz_loss = lovasz_hinge(pred_masks, tgt_padding.float(), pad_masks)
 
-        # ============================================================
-        # [新增 1] Weighted BCE（偏 Recall）
-        # ============================================================
-        # 计算每个 batch 的正负比例 -> 动态正类权重 pos_w
-        # pos_w = neg/pos（上限 clamp 防止正例极少时爆炸）
+        # Weighted binary cross-entropy
+        # Estimate the positive weight from the negative-to-positive ratio.
+        # Cap the ratio to limit the influence of rare positives.
         eps = 1e-6
         valid_cnt = pad_masks.float().sum(-1).clamp_min(1.0)                      # [B]
         pos_cnt = (tgt_padding.float() * pad_masks.float()).sum(-1)              # [B]
         neg_cnt = (valid_cnt - pos_cnt).clamp_min(1.0)                           # [B]
         pos_w = (neg_cnt / pos_cnt.clamp_min(1.0)).clamp(1.0, 20.0)              # [B]
 
-        # 对正类位置乘以 pos_w（逐 batch）
+        # Apply the weight only at positive positions.
         w = torch.ones_like(tgt_padding.float())                                 # [B,N]
-        w = w + (pos_w[:, None] - 1.0) * (tgt_padding.float() > 0.5).float()     # 只放大正类
+        w = w + (pos_w[:, None] - 1.0) * (tgt_padding.float() > 0.5).float()  # Reweight only the positive class.
 
         mask_wbce_loss = (mask_bce_raw * w * pad_masks.float()).sum(-1) / valid_cnt
         mask_wbce_loss = mask_wbce_loss.mean()
 
-        # ============================================================
-        # [新增 2] Tversky Loss（beta>alpha 更重罚 FN => 提 Recall）
-        # ============================================================
-        alpha = 0.3   # FP 权重
-        beta  = 0.7   # FN 权重（更大 => 更偏 recall）
+        # A larger beta penalizes false negatives more heavily.
+        alpha = 0.3  # False positive weight
+        beta  = 0.7  # False negative weight
 
         p = torch.sigmoid(pred_masks)
         g = tgt_padding.float()
@@ -549,12 +525,12 @@ class Criterion(nn.Module):
         mask_tversky_loss = (1.0 - tversky).mean()
 
 
-        warmup_epochs = 10  # 你可以根据总 epoch 数调整，通常设为总数的 10%-20%
+        warmup_epochs = 10
         
         if current_epoch is not None and current_epoch < warmup_epochs:
-            lovasz_w = 0.0  # 前期关掉
+            lovasz_w = 0.0  # Disable this loss during warmup.
         else:
-            lovasz_w = self.loss_weight[4]  # 后期使用配置文件的权重 (比如 0.5)
+            lovasz_w = self.loss_weight[4]  # Apply the configured weight after warmup.
         loss_out['score_loss'] = score_loss
         loss_out['mask_bce_loss'] = mask_bce_loss
         loss_out['mask_dice_loss'] = mask_dice_loss
@@ -570,7 +546,7 @@ class Criterion(nn.Module):
                 self.loss_weight[1] * mask_dice_loss +
                 self.loss_weight[2] * score_loss + 
                 self.loss_weight[3] * sample_loss +
-                lovasz_w   * mask_lovasz_loss+ # 增加 lovasz
+                lovasz_w   * mask_lovasz_loss+
                 self.loss_weight[5] * mask_wbce_loss +
                 self.loss_weight[6] * mask_tversky_loss
             )
@@ -579,7 +555,7 @@ class Criterion(nn.Module):
                 self.loss_weight[0] * 0.2 * mask_bce_loss + 
                 self.loss_weight[1] * mask_dice_loss +
                 self.loss_weight[2] * score_loss +
-                lovasz_w  *  mask_lovasz_loss +# 增加 lovasz (跳过 index 3)
+                lovasz_w  *  mask_lovasz_loss +
                 self.loss_weight[5] * mask_wbce_loss +
                 self.loss_weight[6] * mask_tversky_loss
             )
@@ -600,7 +576,7 @@ def inst_ce_loss(inst_logits, inst_atts, inst_ref_labels_list):
     device = inst_logits.device
     B, I_max = inst_logits.shape
 
-    # target_idx: [B], 每个样本正例 instance 的 index；若找不到正例则设 -100 忽略
+    # Use -100 for samples with no positive instance.
     target_idx = torch.full((B,), -100, dtype=torch.long, device=device)
 
     for b in range(B):
@@ -612,22 +588,21 @@ def inst_ce_loss(inst_logits, inst_atts, inst_ref_labels_list):
         # y: [I_b] 0/1
         pos = (y > 0.5).nonzero(as_tuple=False).view(-1)
         if pos.numel() > 0:
-            target_idx[b] = pos[0].long()  # 你这里 pos_cnt=1，所以直接取第一个
+            target_idx[b] = pos[0].long()
 
-    logits = inst_logits.masked_fill(inst_atts == 0, -1e9)  # 屏蔽 padding
+    logits = inst_logits.masked_fill(inst_atts == 0, -1e9)  # Mask padded instances.
     loss = F.cross_entropy(logits, target_idx, ignore_index=-100)
     return loss
 
 class FocalLoss(nn.Module):
-    """
-    [SOTA 进阶] 难样本挖掘利器。
-    相比普通 CE，它能让模型专注于那些 "明明是负样本，却得分很高" 的干扰项 (Hard Negatives)。
-    gamma: 聚焦参数，通常取 2.0。值越大，对难样本的关注度越高。
+    """Compute focal loss for instance selection.
+
+    Increasing gamma reduces the contribution of well-classified examples.
     """
     def __init__(self, gamma=2.0, alpha=0.25, reduction='mean'):
         super().__init__()
         self.gamma = gamma
-        self.alpha = alpha # 平衡正负样本比例
+        self.alpha = alpha  # Balance positive and negative samples.
         self.reduction = reduction
 
     def forward(self, inputs, targets, ignore_index=-100):
@@ -638,11 +613,10 @@ class FocalLoss(nn.Module):
         # 1. Log Softmax
         log_pt = F.log_softmax(inputs, dim=1)
         
-        # 2. Gather p_t (Target 对应的概率)
-        # 处理 ignore_index
+        # Gather the probability of the target class.
         valid_mask = (targets != ignore_index)
         targets = targets.clone()
-        targets[~valid_mask] = 0 # 临时填充防止 gather 越界
+        targets[~valid_mask] = 0  # Use a valid index for ignored targets before gathering.
         
         pt = log_pt.gather(1, targets.unsqueeze(1)).squeeze(1)
         log_pt = log_pt.gather(1, targets.unsqueeze(1)).squeeze(1)
@@ -665,9 +639,7 @@ class FocalLoss(nn.Module):
             return torch.tensor(0.0, device=inputs.device)
 
 class InfoNCELoss(nn.Module):
-    """
-    [SOTA 标配] 用于拉近 (Text, Target Instance) 的距离，推远 (Text, Background) 的距离。
-    """
+    """Contrast the target instance with other instances in the same scene."""
     def __init__(self, temperature=0.07):
         super().__init__()
         self.temperature = temperature
@@ -680,19 +652,16 @@ class InfoNCELoss(nn.Module):
         """
         B, I, D = inst_feats.shape
         
-        # 1. 归一化特征 (Cosine Similarity 前置步骤)
+        # Normalize features for cosine similarity.
         inst_norm = F.normalize(inst_feats, p=2, dim=-1) # [B, I, D]
         text_norm = F.normalize(text_feats, p=2, dim=-1) # [B, 1, D]
         
-        # 2. 计算相似度矩阵
         # [B, I, D] * [B, D, 1] -> [B, I, 1] -> [B, I]
-        # 这里计算的是每个 batch 内部，文本和所有实例的相似度
+        # Compare each text embedding with all instances in its scene.
         logits = torch.bmm(inst_norm, text_norm.transpose(1, 2)).squeeze(-1)
         logits = logits / self.temperature
         
-        # 3. 计算 Cross Entropy
-        # 目标是让 target_indices 对应的 logit 最大
-        # ignore_index=-100 处理没有 GT 的情况
+        # Ignore samples without a ground-truth match.
         loss = F.cross_entropy(logits, target_indices, ignore_index=-100)
         
         return loss

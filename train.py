@@ -44,7 +44,7 @@ def bind_device_to_local_rank():
         if dist.is_initialized():
             print(f"[DDP] rank={dist.get_rank()} bound to cuda:{local_rank}", flush=True)
     else:
-        # 单卡/非 torchrun 情况
+        # Single-process execution without torchrun
         print("[DDP] LOCAL_RANK not set; running single GPU.")
 
 def ddp_sanity_check():
@@ -55,7 +55,6 @@ def ddp_sanity_check():
     buf = [torch.zeros_like(t) for _ in range(world)]
     dist.all_gather(buf, t)
     devs = [int(x.item()) for x in buf]
-    # 用方案A的 sys.__stdout__ 或方案B的文件写
     import sys
     sys.__stdout__.write(f"[DDP-CHECK] rank={rank}/{world} devices={devs}\n")
     sys.__stdout__.flush()

@@ -33,7 +33,7 @@ class BaseTask:
                 self._nvml_inited = True
 
             import os
-            # 用 LOCAL_RANK 显式定位到当前进程的 GPU
+            # Select the GPU assigned to this process by LOCAL_RANK.
             dev = int(os.environ.get("LOCAL_RANK", 0))
             rank = dist.get_rank() if dist.is_initialized() else -1
 
@@ -48,8 +48,6 @@ class BaseTask:
             )
         except Exception as e:
             print(f"[GPU] query failed: {e}", flush=True)
-
-
 
     def build_model(self, cfg):
         model_config = cfg.model_cfg
@@ -105,7 +103,6 @@ class BaseTask:
     def evaluation(self, model, data_loader, cuda_enabled=True):
         metric_logger = MetricLogger(delimiter="  ")
         header = "Evaluation"
-        # TODO make it configurable
         print_freq = 10
 
         results = []
@@ -206,7 +203,6 @@ class BaseTask:
         metric_logger.add_meter("loss", SmoothedValue(window_size=1, fmt="{value:.4f}"))
 
         # if iter-based runner, schedule lr based on inner epoch.
-        #self.print_gpu_usage()
         logging.info("Start training epoch {}, {} iters per inner epoch.".format(epoch, iters_per_epoch))
         header = "Train: data epoch: [{}]".format(epoch)
         if start_iters is None:

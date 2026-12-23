@@ -24,7 +24,7 @@ import glob
 import random
 import scipy.ndimage as ndimage
 from scipy import interpolate
-from scipy.spatial.distance import cdist # (这个在 `elastic` 里好像没用，但你之前的脚本里有，以防万一)
+from scipy.spatial.distance import cdist
 from torch_scatter import scatter_mean
 
 class SEGA3DReasoningDataset(BaseDataset):
@@ -71,17 +71,12 @@ class SEGA3DReasoningDataset(BaseDataset):
         self.with_label = True
         self.annotation = new_annotation
 
-        # -------------------------------
-        # ScanNet 文件
-        # -------------------------------
+        # ScanNet scenes
         self.scannet_sp_filenames = sorted(
             glob.glob(osp.join(self.pts_root, "scannetv2", self.prefix, "*_reason.pth"))
         )
 
-        # -------------------------------
-        # Matterport / MP3D 文件
-        # 参考老 dataset_ol.py
-        # -------------------------------
+        # Matterport3D scenes
         self.mp3d_root = osp.join(self.pts_root, "matterport")
         self.mp3d_sp_filenames = []
         split_name = "train" if self.training else "val"
@@ -97,7 +92,7 @@ class SEGA3DReasoningDataset(BaseDataset):
         self.sp_filenames = sorted(self.scannet_sp_filenames + self.mp3d_sp_filenames)
         assert len(self.sp_filenames) > 0, "Empty dataset."
 
-        # 统一 scene_id -> file path
+        # Index scene files by scene ID.
         self.sp_map = {}
         for p in self.sp_filenames:
             stem = osp.splitext(osp.basename(p))[0]
@@ -113,7 +108,7 @@ class SEGA3DReasoningDataset(BaseDataset):
         self.aug = True     
 
 
-        # ===== ScanNet instance meta =====
+        # ScanNet instance metadata
         self.inst_map = {}
         self.inst_dir = osp.join(self.pts_root, "scannetv2", f"{self.prefix}_instance")
         if osp.isdir(self.inst_dir):
@@ -131,7 +126,6 @@ class SEGA3DReasoningDataset(BaseDataset):
             print(f"[WARN] ScanNet instance meta dir not found: {self.inst_dir}")
             self.inst_filenames = []
 
-        # ============================================
         self.gt_prob = 0.0 if self.training else 0.0
         self.use_prediction = True
         self.pred_root = candidate_cfg.get("scannet_semantic", osp.join(pts_root, "candidates", "reasoning", "scannet_semantic"))
@@ -140,16 +134,14 @@ class SEGA3DReasoningDataset(BaseDataset):
         self.tem = 0
         self.tem2 = 0 
 
-        # mp3d room type（可选）
+        # Optional MP3D room type
         self.mp3d_room_type = {}
         mp3d_room_type_json = candidate_cfg.get("room_types", osp.join(pts_root, "matterport", "mp3d_room_type.json"))
         if osp.exists(mp3d_room_type_json):
             with open(mp3d_room_type_json, "r") as f:
                 self.mp3d_room_type = json.load(f)
 
-        # =========================================================
-        # MP3D predicted / exported instance root (预留位置)
-        # =========================================================
+        # Directory for MP3D instance predictions
         self.mp3d_inst_pred_root = candidate_cfg.get("matterport_instances", osp.join(pts_root, "candidates", "reasoning", "matterport_instances"))
 
         self.mp3d_inst_map = {}
@@ -163,17 +155,8 @@ class SEGA3DReasoningDataset(BaseDataset):
         else:
             print(f"[WARN] MP3D instance pred root not found: {self.mp3d_inst_pred_root}")
 
-
-
     def parse_mp3d_pred_inst(self, meta, xyz_middle=None, orig_idx_keep=None):
-        """
-        目标：
-        返回一个统一 dict，后面 __getitem__ 里直接用。
-
-        当前版本只做预留和兼容：
-        1) 如果 meta 已经含有我们需要的字段，就直接取
-        2) 如果没有，就先原样返回 raw，等你给样本再补
-        """
+        """Extract known MP3D instance fields and retain the original metadata."""
         out = {
             "raw_meta": meta,
             "inst_masks_full": None,
@@ -185,7 +168,7 @@ class SEGA3DReasoningDataset(BaseDataset):
         }
 
         if isinstance(meta, dict):
-            # 这些 key 只是“尝试读取”，不保证一定存在
+            # Accept alternative field names used by different exporters.
             for k in ["pred_masks", "inst_masks", "masks"]:
                 if k in meta:
                     out["inst_masks_full"] = meta[k]
@@ -217,17 +200,13 @@ class SEGA3DReasoningDataset(BaseDataset):
                     break
 
         elif isinstance(meta, (list, tuple)):
-            # 先不假设顺序，原样交回去，避免误解析
+            # Preserve positional metadata without assuming a field order.
             out["raw_meta"] = meta
 
         return out
     
     def load_mp3d_pred_inst(self, filename: str):
-        """
-        先做 raw loader，不预设内部格式。
-        等你给一个样本 payload 后，再精确解析成
-        inst2p_offsets / inst2p_indices / inst_bbox / inst_sem_mode / inst_masks。
-        """
+        """Load the raw MP3D prediction payload on the CPU."""
         meta = torch.load(filename, map_location="cpu")
         return meta
     
@@ -266,12 +245,11 @@ class SEGA3DReasoningDataset(BaseDataset):
         
         data = torch.load(filename)
 
-        # 兼容 tuple / list / dict 三种保存方式
         if isinstance(data, (list, tuple)):
             if len(data) == 5:
                 xyz, rgb, superpoint, sem_labels, instance_labels = data
             elif len(data) == 4:
-                # mp3d 常见：第四项就是 point-level instance/object labels
+                # MP3D stores per-point instance IDs in the fourth field.
                 xyz, rgb, superpoint, instance_labels = data
                 sem_labels = np.full(xyz.shape[0], -1, dtype=np.int64)
             elif len(data) == 3:
@@ -281,7 +259,6 @@ class SEGA3DReasoningDataset(BaseDataset):
             else:
                 raise ValueError(f"Unsupported tuple length: {len(data)} in {filename}")
         elif isinstance(data, dict):
-            # 如果后面你想改成 dict 存，这里也可以兼容
             xyz = data["xyz"]
             rgb = data["rgb"]
             superpoint = data["superpoint"]
@@ -290,7 +267,7 @@ class SEGA3DReasoningDataset(BaseDataset):
         else:
             raise TypeError(f"Unrecognized refer file format: {type(data)} in {filename}")
 
-        # 统一转成 numpy，方便后面 data_aug / elastic 继续用 numpy 写法
+        # Convert to NumPy for point cloud augmentation.
         if torch.is_tensor(xyz):
             xyz = xyz.cpu().numpy()
         if torch.is_tensor(rgb):
@@ -306,7 +283,7 @@ class SEGA3DReasoningDataset(BaseDataset):
     def transform_train(self, xyz, rgb, superpoint, semantic_label, instance_label, desc=None, camera=None):
         xyz_world = xyz.copy()
 
-        # 方向词检测（你已经有 _is_view_dependent）
+        # Check for view-dependent expressions before flipping or rotating the scene.
         view_dep = self._is_view_dependent(desc) if desc is not None else False
 
         if self.aug:
@@ -317,7 +294,7 @@ class SEGA3DReasoningDataset(BaseDataset):
             xyz_middle = xyz.copy()
             m = np.eye(3, dtype=np.float32)
 
-        # === camera 同步到增强坐标系（和 xyz_middle 同坐标）===
+        # Transform the camera and points in the same coordinate frame.
         cam_pos = np.zeros((3,), dtype=np.float32)
         cam_lookat = np.zeros((3,), dtype=np.float32)
         cam_dir = np.zeros((3,), dtype=np.float32)
@@ -327,7 +304,7 @@ class SEGA3DReasoningDataset(BaseDataset):
             pos = np.array(camera["position"], dtype=np.float32)
             lookat = np.array(camera["lookat"], dtype=np.float32)
 
-            # 关键：与 xyz 同样右乘 m
+            # Apply the same right multiplication as for the point coordinates.
             cam_pos = pos @ m
             cam_lookat = lookat @ m
 
@@ -335,7 +312,6 @@ class SEGA3DReasoningDataset(BaseDataset):
             cam_dir = d / (np.linalg.norm(d) + 1e-6)
             cam_valid = True
 
-        # === 你原来的后续逻辑不动 ===
         rgb += np.random.randn(3) * 0.1
         xyz = xyz_middle * 50
         if self.with_elastic:
@@ -358,7 +334,6 @@ class SEGA3DReasoningDataset(BaseDataset):
 
         xyz_world = xyz_world[valid_idxs]
 
-        # 额外把 camera/增强信息返回
         return (xyz, xyz_middle, rgb, superpoint, semantic_label, instance_label,
                 uniq_sp_ids, xyz_world, orig_idx_keep,
                 cam_pos, cam_lookat, cam_dir, cam_valid, view_dep)
@@ -366,9 +341,9 @@ class SEGA3DReasoningDataset(BaseDataset):
     def transform_test(self, xyz, rgb, superpoint, semantic_label, instance_label, camera=None, desc=None):
         xyz_world = xyz.copy()
 
-        xyz_middle = xyz  # 与 camera 同坐标系（原始 scan 坐标）
+        xyz_middle = xyz  # Original scan coordinates
 
-        # ====== camera（eval 无增强，直接用原值）======
+        # Use the original camera pose at evaluation time.
         cam_pos = np.zeros((3,), np.float32)
         cam_lookat = np.zeros((3,), np.float32)
         cam_dir = np.zeros((3,), np.float32)
@@ -383,7 +358,6 @@ class SEGA3DReasoningDataset(BaseDataset):
             d = cam_lookat - cam_pos
             cam_dir = d / (np.linalg.norm(d) + 1e-6)
             cam_valid = True
-        # ============================================
 
         xyz = xyz_middle * 50
         xyz -= xyz.min(0)
@@ -475,8 +449,6 @@ class SEGA3DReasoningDataset(BaseDataset):
                 instance_label[instance_label == instance_label.max()] = j
             j += 1
         return instance_label
-    
-
 
     def get_cropped_inst_label(
         self,
@@ -514,9 +486,7 @@ class SEGA3DReasoningDataset(BaseDataset):
     
 
     def __getitem__(self, index: int) -> Tuple:
-        # -------------------------------------------------------
-        # 1. 基础文本与标注信息准备
-        # -------------------------------------------------------
+        # Prepare the question and annotations.
         data = self.annotation[index]
         scan_id = data.get("scene_id", data.get("scene_name"))
         ann_type = self._infer_ann_type(data, scan_id)
@@ -527,19 +497,15 @@ class SEGA3DReasoningDataset(BaseDataset):
         question_raw = data["question"]
         question_text = self.text_processor(question_raw)
 
-        #room_target = self._extract_room_type(question_raw)   # 从 question 里抽 room type
         question = random.choice(self.short_question_list).format(description=question_text)
 
         obj_cat = data.get("object_name", "unknown")
         camera = None
         
-        # 答案生成 (完全保留原逻辑)
         room_target = self._extract_room_type(question_raw, scan_id=scan_id, ann_type=ann_type)
         answers = [random.choice(self.answer_list).format(location=room_target)]
 
-        # -------------------------------------------------------
-        # 2. 加载原始点云数据 (作为基准)
-        # -------------------------------------------------------
+        # Load the uncropped scene.
         sp_filename = self.sp_map.get(scan_id)
         if sp_filename is None:
              sp_filename = os.path.join(self.pts_root, "scannetv2", self.prefix, f"{scan_id}_reason.pth")
@@ -551,44 +517,31 @@ class SEGA3DReasoningDataset(BaseDataset):
         if ann_type == "mp3d":
             mp3d_inst_filename = self.mp3d_inst_map.get(scan_id, None)
         # data_loaded: (xyz, rgb, superpoint, sem_labels, instance_labels)
-        # 注意：这里的 xyz 是原始未裁剪的，RGB 是原始颜色
         data_loaded = self.load(sp_filename)
-        # 保留一份“原始逐点 instance id”，后面只给 mp3d 做 object_id_local 映射
+        # Keep the original point labels to recover local MP3D object IDs.
         raw_instance_labels_full = data_loaded[4].copy() if data_loaded[4] is not None else None
         
-        # -------------------------------------------------------
-        # 3. 检查模式：是使用 Pointcept 预测数据，还是使用 GT？
-        # -------------------------------------------------------
+        # Select the source of instance masks.
         use_prediction_global = getattr(self, "use_prediction", False)
         pred_filename = os.path.join(self.pred_root, f"{scan_id}_pred.npy") if use_prediction_global else None
-        #is_pred_mode = (use_prediction and os.path.exists(pred_filename))
-        # 默认模式
         mode_switch = "gt"
 
         if use_prediction_global and os.path.exists(pred_filename):
             if self.training:
-                # 训练时：掷骰子
+                # Sample the mask source during training.
                 if random.random() < self.gt_prob:
-                    mode_switch = "gt"   # 强制用 GT
+                    mode_switch = "gt"
                 else:
-                    mode_switch = "pred" # 用 Pointcept 预测
+                    mode_switch = "pred"
             else:
-                # 测试时：强制用 Pred (模拟真实场景)
+                # Use predictions at evaluation time when available.
                 mode_switch = "pred"
         else:
-            # 如果没开预测或者没文件，只能用 GT
             mode_switch = "gt"
 
-        # 设置标志位，供后面逻辑使用
         is_pred_mode = (ann_type == "scannet") and (mode_switch == "pred")
 
-            
-
-
-        # -------------------------------------------------------
-        # 4. 执行 Transform (核心步骤：裁剪 + 增强)
-        # -------------------------------------------------------
-        # 无论哪种模式，都必须经过这一步来获得 xyz_middle (归一化坐标) 和 mask
+        # Apply the same crop and augmentation pipeline to both sources.
 
         if self.training:
             data_trans = self.transform_train(*data_loaded, desc=data["question"], camera=camera)
@@ -598,9 +551,7 @@ class SEGA3DReasoningDataset(BaseDataset):
             data_trans = self.transform_test(*data_loaded, camera=camera, desc=data["question"])
             (xyz, xyz_middle, feat, superpoint_aug, semantic_label, instance_label, uniq_sp_ids_full, xyz_world, orig_idx_keep,
             cam_pos, cam_lookat, cam_dir, cam_valid, view_dep) = data_trans
-        # -------------------------------------------------------
-        # 4.0 ScanNet: 直接构建 semantic GT
-        # -------------------------------------------------------
+        # Build the ScanNet semantic ground truth.
         sem_gt_mask_np = None
         gt_pmask = None
         gt_spmask = None
@@ -612,9 +563,7 @@ class SEGA3DReasoningDataset(BaseDataset):
                 object_id=object_id,
             )
         
-        # -------------------------------------------------------
-        # 4.1 构造 raw GT mask，并为不同数据源确定 object_id_local
-        # -------------------------------------------------------
+        # Construct the target mask and resolve the local object ID.
         object_id_local = int(object_id)
         best_iou_local = -1.0
 
@@ -626,7 +575,7 @@ class SEGA3DReasoningDataset(BaseDataset):
             raw_gt_mask_np = (raw_inst_crop == int(object_id))   # [N_new] bool
 
         if ann_type == "mp3d":
-            # MP3D 继续用 old -> new 映射即可
+            # Map the original MP3D instance ID to the cropped scene.
             if raw_inst_crop is not None:
                 old2new_inst = {}
                 valid_old_ids = np.unique(raw_inst_crop)
@@ -644,10 +593,7 @@ class SEGA3DReasoningDataset(BaseDataset):
             object_id_local = -1
             raw_gt_mask_np = None
 
-        # -------------------------------------------------------
-        # 5. 准备实例级数据 (CSR / BBox / Ref Labels)
-        # -------------------------------------------------------
-        # 声明变量
+        # Prepare instance indices, bounding boxes and reference labels.
         inst2p_offsets_full = None
         inst2p_indices_full = None
         inst_bbox_full = None
@@ -658,9 +604,7 @@ class SEGA3DReasoningDataset(BaseDataset):
         target_quality = 0.0
   
         if ann_type == "mp3d":
-            # ===========================================
-            # 分支 A: MP3D predicted instances
-            # ===========================================
+            # MP3D instance predictions
             if mp3d_inst_filename is None:
                 raise FileNotFoundError(f"Missing MP3D inst file for {scan_id}")
 
@@ -679,10 +623,10 @@ class SEGA3DReasoningDataset(BaseDataset):
 
             pt_masks = (pt_masks > 0).astype(np.bool_)   # [M, N_orig]
 
-            # crop 到当前增强/裁剪后的点
+            # Restrict the masks to retained points.
             cropped_masks = pt_masks[:, orig_idx_keep]   # [M, N_new]
 
-            # 过滤 crop 后为空的实例
+            # Drop instances with no points after cropping.
             valid_inst = (cropped_masks.sum(axis=1) > 0)
             final_masks = cropped_masks[valid_inst]
             final_scores = pt_scores[valid_inst]
@@ -724,20 +668,17 @@ class SEGA3DReasoningDataset(BaseDataset):
             inst_filename = mp3d_inst_filename
 
         elif is_pred_mode:
-            # ===========================================
-            # 分支 B: ScanNet semantic prediction candidates
-            # 每个出现过的语义类 -> 一个 candidate mask
-            # ===========================================
+            # ScanNet semantic predictions
+            # Build one mask per predicted class present in the scene.
             pred_sem = np.load(pred_filename)   # [N_orig], int
 
-            # crop 到当前增强/裁剪后的点
+            # Restrict the masks to retained points.
             pred_sem_crop = pred_sem[orig_idx_keep].astype(np.int64)   # [N_new]
 
-            # 过滤 ignore
+            # Exclude ignored labels.
             valid_cls = np.unique(pred_sem_crop)
             valid_cls = valid_cls[valid_cls >= 0]
 
-            # 如果一个场景里没有有效类，给空候选
             if valid_cls.size == 0:
                 final_masks = np.zeros((0, xyz.shape[0]), dtype=np.bool_)
                 inst_sem_mode_full = np.zeros((0,), dtype=np.int64)
@@ -747,7 +688,7 @@ class SEGA3DReasoningDataset(BaseDataset):
 
                 for cls in valid_cls.tolist():
                     m = (pred_sem_crop == cls)
-                    # 过滤太小的 semantic 区域，避免全是噪声
+                    # Discard small semantic regions.
                     if m.sum() < 20:
                         continue
                     final_masks.append(m)
@@ -784,9 +725,7 @@ class SEGA3DReasoningDataset(BaseDataset):
             inst_sem_mode_full = torch.from_numpy(inst_sem_mode_full).long()
             inst_filename = pred_filename
         else:
-            # ===========================================
-            # 分支 C: ScanNet GT 数据
-            # ===========================================
+            # ScanNet ground-truth instances
             inst_filename = self.inst_map.get(scan_id)
             if inst_filename is None:
                 raise FileNotFoundError(f"Missing instmeta file for {scan_id}")
@@ -811,7 +750,6 @@ class SEGA3DReasoningDataset(BaseDataset):
                 object_id=object_id,
             )
 
-            # 这里保留你原本的 ScanNet GT 逻辑
             inst_bbox_full = torch.zeros((num_inst, 6), dtype=torch.float32)
             for i in range(num_inst):
                 pts_i = xyz_middle[instance_label == i]
@@ -841,14 +779,10 @@ class SEGA3DReasoningDataset(BaseDataset):
                     valid_s = s[s >= 0]
                     if valid_s.size > 0:
                         inst_class_ids[i] = torch.bincount(torch.from_numpy(valid_s).long()).argmax()
-        
 
-
-        # -------------------------------------------------------
-        # 6. 计算辅助 Loss 需要的 GT Mask
-        # ScanNet: 已在 4.0 用 semantic GT 构造
-        # MP3D: 这里补 instance/object GT
-        # -------------------------------------------------------
+        # Ground-truth masks for auxiliary losses
+        # ScanNet uses the semantic mask computed above.
+        # MP3D uses the object mask.
         instance_label_tensor = torch.from_numpy(instance_label).long()
         superpoint_tensor = torch.from_numpy(superpoint_aug).long()
 
@@ -860,13 +794,12 @@ class SEGA3DReasoningDataset(BaseDataset):
                     object_id_local,
                 )
             else:
-                # 没找到合法 object_id_local，就给空 mask，避免 None 爆炸
+                # Use an empty mask when the target ID is invalid.
                 gt_pmask = torch.zeros(instance_label_tensor.shape[0], dtype=torch.float32)
                 num_sp = int(superpoint_aug.max()) + 1 if superpoint_aug.size > 0 else 0
                 gt_spmask = torch.zeros(num_sp, dtype=torch.float32)
 
         elif ann_type == "scannet":
-            # ScanNet 的 gt_pmask / gt_spmask 已经在 4.0 构造好
             if gt_pmask is None or gt_spmask is None:
                 raise RuntimeError(
                     f"[SCANNET-GT-ERROR] semantic gt not built | "
@@ -882,9 +815,8 @@ class SEGA3DReasoningDataset(BaseDataset):
                 f"scan_id={scan_id} ann_type={ann_type} object_id={object_id}"
             )
         
-        # 区域 Mask (Box 范围内)
-        # 注意：xyz_middle 还是 numpy，这里要小心操作
-        object_points = xyz_middle[gt_pmask.bool().numpy()] # 转回 numpy 做索引
+        # Region supervision
+        object_points = xyz_middle[gt_pmask.bool().numpy()]
         
         if object_points.shape[0] > 0:
             min_c = object_points.min(axis=0)
@@ -893,16 +825,14 @@ class SEGA3DReasoningDataset(BaseDataset):
 
             size = max_c - min_c
             scene_center = xyz_middle.mean(axis=0) 
-            # 2. 将物体的绝对中心，转换为相对于当前场景中心的偏移量
+            # Express the object center relative to the scene center.
             rel_center = center - scene_center 
-            # 3. 组合成最终的 [相对 cx, 相对 cy, 相对 cz, w, h, l]
-            #target_bbox = torch.from_numpy(np.concatenate([rel_center, size])).float()#改
             target_bbox = torch.from_numpy(np.concatenate([center, size])).float()
 
             # obj_mask_np: [N] bool
             obj_mask_np = gt_pmask.bool().numpy()
 
-            # 用 AABB 自适应扩张生成 region（numpy bool）
+            # Adapt the region size by expanding the axis-aligned bounding box.
             region_label = self._compute_region_aabb_adaptive(
                 xyz_middle=xyz_middle,        # numpy [N,3]
                 obj_mask=obj_mask_np,         # numpy [N]
@@ -917,7 +847,6 @@ class SEGA3DReasoningDataset(BaseDataset):
 
             region_label_tensor = torch.from_numpy(region_label)
             gt_pmask_region, gt_spmask_region = self.get_ref_mask_region(region_label_tensor, superpoint_tensor)
-            # region_label 是 numpy bool，转 tensor 传进去
             region_label_tensor = torch.from_numpy(region_label)
             gt_pmask_region, gt_spmask_region = self.get_ref_mask_region(region_label_tensor, superpoint_tensor)
         else:
@@ -925,14 +854,12 @@ class SEGA3DReasoningDataset(BaseDataset):
             gt_spmask_region = torch.zeros_like(gt_spmask)
             target_bbox = torch.zeros(6, dtype=torch.float32)
         
-        # -------------------------------------------------------
-        # 7. Oracle pseudo viewpoint (reason v1)
-        # -------------------------------------------------------
+        # Estimate a camera pose from the scene and query.
         scene_xyz_t = torch.from_numpy(xyz_middle).float()
         all_inst_centers_t = None
         if inst_bbox_full is not None and torch.is_tensor(inst_bbox_full) and inst_bbox_full.numel() > 0:
-            # compute_bbox_from_mask 产出的 bbox 是 [cx, cy, cz, sx, sy, sz]
-            # ScanNet GT 这里虽然还是旧格式 [min,max]，但本轮先不动 ScanNet 路径
+            # Predicted boxes use [cx, cy, cz, sx, sy, sz].
+            # ScanNet ground-truth boxes use minima and maxima.
             if ann_type == "mp3d" or is_pred_mode:
                 all_inst_centers_t = inst_bbox_full[:, :3].float()
 
@@ -942,9 +869,7 @@ class SEGA3DReasoningDataset(BaseDataset):
         if inst_bbox_full is not None and torch.is_tensor(inst_bbox_full) and inst_bbox_full.numel() > 0:
             all_inst_centers_t = inst_bbox_full[:, :3].float()
 
-        # -----------------------------
-        # cam 专用目标：默认不用 GT
-        # -----------------------------
+        # Choose a camera target from predicted candidates.
         cam_target_bbox = None
         cam_source = "none"
 
@@ -959,7 +884,7 @@ class SEGA3DReasoningDataset(BaseDataset):
             if cam_target_bbox is not None:
                 cam_source = "pred_sem"
 
-        # 可选：如果你以后想保留一个极小概率 GT fallback，再开这个开关
+        # Ground-truth fallback is disabled by default.
         use_gt_cam_fallback = False
         if cam_target_bbox is None and use_gt_cam_fallback:
             if gt_pmask.sum().item() > 0 and target_bbox.abs().sum().item() > 1e-6:
@@ -1000,22 +925,21 @@ class SEGA3DReasoningDataset(BaseDataset):
             'coord_float': torch.from_numpy(xyz_middle).float(),
             'xyz_world': torch.from_numpy(xyz_world).float(),
             'feat': torch.from_numpy(feat).float(),
-            'superpoint': superpoint_tensor, # 已经在上面转成 tensor 了
+            'superpoint': superpoint_tensor,
             'object_id': object_id,
             'gt_pmask': gt_pmask,
             'gt_spmask': gt_spmask,
-            'sp_ref_mask': None, # 占位
+            'sp_ref_mask': None,
             'lang_tokens': None,
             'answers': answers,
             "text_input": question,
             "sp_filename": sp_filename,
             
-            # 注意：原来的顺序里，region 在 filename 后面，obj_cat 在 region 后面
             'gt_pmask_region': gt_pmask_region,
             'gt_spmask_region': gt_spmask_region,
             'obj_cat': obj_cat,
 
-            # ==== 核心实例信息 ====
+            # Instance data
             'inst_masks': inst_masks,           
             'inst_ref_labels': inst_ref_labels, 
             'inst_class_ids': inst_class_ids,   
@@ -1066,7 +990,6 @@ class SEGA3DReasoningDataset(BaseDataset):
 
         nonmatch_rows = []
         upper_tq_rows = []
-        # =================================
 
         for i, data in enumerate(batch):
             try:
@@ -1098,7 +1021,7 @@ class SEGA3DReasoningDataset(BaseDataset):
                 inst_filename = data['inst_filename']
                 t_qual = data['target_quality']
                 target_bbox = data['target_bbox']
-                # === 新增 camera ===
+                # Camera parameters
                 meta_id = data.get('meta_id', f"{scan_id}|{object_id}|{ann_id}")
                 cam_pos = data.get('cam_pos', torch.zeros(3))
                 cam_lookat = data.get('cam_lookat', torch.zeros(3))
@@ -1108,14 +1031,8 @@ class SEGA3DReasoningDataset(BaseDataset):
 
                 gt_sem_pmask = data.get('gt_sem_pmask', None)
                 gt_inst_pmask_raw = data.get('gt_inst_pmask_raw', None)
-                # =======================================================
-                # ScanNet semantic debug
-                # 说明：
-                # 1) gt_pmask 本身就是当前 semantic GT
-                # 2) 更有意义的是看：
-                #    - 同类候选并集 对 gt_pmask 的覆盖
-                #    - 正样本候选并集 对 gt_pmask 的覆盖
-                # =======================================================
+                # ScanNet semantic coverage
+                # Compare candidate coverage against the semantic ground truth.
                 if str(scan_id).startswith("scene"):
                     gt_mask_dbg = (gt_pmask > 0.5)
 
@@ -1136,8 +1053,7 @@ class SEGA3DReasoningDataset(BaseDataset):
                     pos_iou = 0.0
                     pos_ratio = 0.0
 
-                    # 只在 point-level candidate mask 时统计
-                    # 你的 ScanNet pred sem 分支里 inst_masks_b 是 [M, N_points]
+                    # Compute coverage only for point-level masks of shape [M, N_points].
                     if (
                         inst_masks_b is not None
                         and torch.is_tensor(inst_masks_b)
@@ -1159,7 +1075,7 @@ class SEGA3DReasoningDataset(BaseDataset):
                         num_cls_match = int(cls_match_mask.sum().item())
                         num_pos = int(pos_mask.sum().item())
 
-                        # -------- 同类候选并集 --------
+                        # Union of same-class candidates
                         if num_cls_match > 0:
                             cls_union = (inst_masks_b[cls_match_mask].sum(dim=0) > 0)
                             inter = (cls_union & gt_mask_dbg).sum().item()
@@ -1172,7 +1088,7 @@ class SEGA3DReasoningDataset(BaseDataset):
                             cls_iou = inter / (union + 1e-6)
                             cls_ratio = pred_sum / (gt_mask_dbg.numel() + 1e-6)
 
-                        # -------- 正样本候选并集 --------
+                        # Union of positive candidates
                         if num_pos > 0:
                             pos_union = (inst_masks_b[pos_mask].sum(dim=0) > 0)
                             inter = (pos_union & gt_mask_dbg).sum().item()
@@ -1205,11 +1121,11 @@ class SEGA3DReasoningDataset(BaseDataset):
                         "target_quality": float(t_qual),
                     })
             except ValueError:
-                print("[FATAL ERROR] collater 和 __getitem__ 返回值数量不匹配!")
+                print("[FATAL ERROR] Mismatched field counts in collater and __getitem__.")
                 print("data.keys() =", data.keys())
                 raise
             
-            # 1) superpoint 偏移（点云那条原逻辑）
+            # Offset superpoint IDs across scenes in the batch.
             superpoint = src_superpoint + superpoint_bias
             superpoint_bias = superpoint.max().item() + 1
             batch_offsets.append(superpoint_bias)
@@ -1236,10 +1152,7 @@ class SEGA3DReasoningDataset(BaseDataset):
             gt_pmasks.append(gt_pmask)
             gt_pmasks_region.append(gt_pmask_region)
 
-            # -------------------------------------------------------
-            # Debug 1: 当前 gt_pmask 和显式保存的 gt_sem_pmask 的覆盖率
-            # 说明：按你现在的代码，这个理论上应接近 1
-            # -------------------------------------------------------
+            # Compare the reference mask with the stored semantic mask.
             if gt_sem_pmask is not None:
                 a = (gt_pmask > 0.5)
                 b = (gt_sem_pmask > 0.5)
@@ -1254,10 +1167,7 @@ class SEGA3DReasoningDataset(BaseDataset):
                 gt_vs_sem_stats.append([cover_a_by_b, cover_b_by_a, iou_ab])
 
 
-            # -------------------------------------------------------
-            # Debug 2: raw instance GT 和 semantic GT 的覆盖率
-            # 这个更有诊断价值
-            # -------------------------------------------------------
+            # Compare the original instance mask with the semantic mask.
             if gt_inst_pmask_raw is not None and gt_sem_pmask is not None:
                 a = (gt_inst_pmask_raw > 0.5)
                 b = (gt_sem_pmask > 0.5)
@@ -1271,9 +1181,7 @@ class SEGA3DReasoningDataset(BaseDataset):
 
                 inst_vs_sem_stats.append([cover_inst_by_sem, cover_sem_by_inst, iou_inst_sem])
 
-            # =======================================================
-            # 统计 theoretical upper bound + nonmatch 样本
-            # =======================================================
+            # Track the upper bound on IoU and count unmatched samples.
             upper_tq_rows.append(float(t_qual))
 
             if str(scan_id).startswith("scene"):
@@ -1289,7 +1197,7 @@ class SEGA3DReasoningDataset(BaseDataset):
                 if inst_class_ids_b is not None and torch.is_tensor(inst_class_ids_b):
                     cls_match_num_dbg = int((inst_class_ids_b == int(object_id)).sum().item())
 
-                # 没有同类候选
+                # No candidate of the target class
                 if cls_match_num_dbg == 0:
                     nonmatch_rows.append({
                         "scan_id": str(scan_id),
@@ -1323,28 +1231,20 @@ class SEGA3DReasoningDataset(BaseDataset):
 
             target_bboxes_list.append(target_bbox)
 
-            # =======================================================
-            # >>> [修改] 统计逻辑：使用 inst_sem_mode_full (全量数据)
-            # =======================================================
-            # inst_sem_mode_full: [I] 包含该场景文件中所有实例的语义类别，不受 crop 影响
+            # Count instance classes across the full scene before cropping.
             if inst_sem_mode_full is not None:
-                # 1. 确保在 CPU 上并转为 numpy (如果它还不是的话)
                 if torch.is_tensor(inst_sem_mode_full):
                     full_sem_ids = inst_sem_mode_full.cpu().numpy()
                 else:
                     full_sem_ids = inst_sem_mode_full
                 
-                # 2. 过滤掉无效值 (通常 -1 或 255 代表 ignore)
-                # 注意：ScanNet 训练数据通常是 0-19，但也可能有 -1
+                # Exclude ignored labels.
                 valid_ids = full_sem_ids[full_sem_ids >= 0] 
                 
-                # 3. 更新到全局集合
                 global_unique_class_ids.update(valid_ids.tolist())
 
         
-        # =======================================================
-        # batch-level semantic debug print
-        # =======================================================
+        # Batch-level semantic diagnostics
         def _is_rank0():
             try:
                 import torch.distributed as dist
@@ -1384,7 +1284,7 @@ class SEGA3DReasoningDataset(BaseDataset):
             )
             '''
 
-            # 额外打印最差的几个样本，方便你抓具体问题
+            # Report the lowest-scoring samples.
             worst_rows = sorted(sem_dbg_rows, key=lambda x: x["pos_iou"])[: min(3, len(sem_dbg_rows))]
             for x in worst_rows:
                 print(
@@ -1397,10 +1297,7 @@ class SEGA3DReasoningDataset(BaseDataset):
                     f"tq={x['target_quality']:.3f}"
                 )
 
-            # =======================================================
-            # mismatch / theoretical upper bound debug
-            # 放在 for batch 循环结束后，batch_offsets = ... 之前
-            # =======================================================
+            # Unmatched samples and upper bounds on IoU
             def _is_rank0():
                 try:
                     import torch.distributed as dist
@@ -1409,17 +1306,13 @@ class SEGA3DReasoningDataset(BaseDataset):
                     return True
 
             if _is_rank0():
-                # 这些列表需要在 for 循环前初始化
-                # nonmatch_rows = []
-                # upper_tq_rows = []
 
                 total_samples = len(scan_ids)
                 nonmatch_count = len(nonmatch_rows)
                 match_count = total_samples - nonmatch_count
                 nonmatch_ratio = nonmatch_count / (total_samples + 1e-6)
 
-                # 当前 batch 理论上限：
-                # tq = 当前候选池下“最好可选候选”的 IoU（你当前语义候选设置下基本可这么理解）
+                # Target quality measures the best candidate IoU for each sample.
                 upper_all = 0.0
                 upper_matched = 0.0
                 if len(upper_tq_rows) > 0:
@@ -1489,12 +1382,12 @@ class SEGA3DReasoningDataset(BaseDataset):
             'lang_masks': None,
             'n_answers': torch.LongTensor(n_answers),
             'sp_filenames': sp_filename_list,
-            'coord_float': coords_float,      # 你如果之前没返回，可以顺手加上
-            'xyz_world': xyz_world,           # <--- 新增：给后面可视化用
-            # ==== 新增：实例级信息（保持 list，不拼成大 tensor） ====
-            'inst_masks': inst_masks_list,            # list 长度 B，每个 [N_inst_b, N_sp_b]
-            'inst_ref_labels': inst_ref_labels_list,  # list 长度 B，每个 [N_inst_b]
-            'inst_class_ids': inst_class_ids_list,     # list 长度 B，每个 [N_inst_b]  <-- 新增
+            'coord_float': coords_float,
+            'xyz_world': xyz_world,
+            # Keep variable-length instance data in per-scene lists.
+            'inst_masks': inst_masks_list,  # [N_inst_b, N_sp_b] per scene
+            'inst_ref_labels': inst_ref_labels_list,  # [N_inst_b] per scene
+            'inst_class_ids': inst_class_ids_list,  # [N_inst_b] per scene
             'inst2p_offsets_full': inst2p_offsets_full_list,
             'inst2p_indices_full': inst2p_indices_full_list,
             'inst_bbox_full': inst_bbox_full_list,
@@ -1530,11 +1423,7 @@ class SEGA3DReasoningDataset(BaseDataset):
         inst_masks=None,
         xyz_middle=None,
     ):
-        """
-        从候选里选一个 bbox 作为 cam 的 pseudo target。
-        不使用 gt_pmask / gt bbox。
-        适合 ScanNet semantic candidates。
-        """
+        """Select a camera target from candidate boxes of the requested class."""
         if inst_bbox_full is None or inst_class_ids is None:
             return None, 0.0
 
@@ -1551,12 +1440,12 @@ class SEGA3DReasoningDataset(BaseDataset):
         if bbox.shape[0] == 0 or cls_ids.shape[0] == 0:
             return None, 0.0
 
-        # 先只看同语义类候选
+        # Restrict camera targets to candidates of the requested class.
         cand_idx = np.where(cls_ids == int(object_id))[0]
         if cand_idx.size == 0:
             return None, 0.0
 
-        # 候选面积/体积打分
+        # Score candidates by size.
         if inst_masks is not None:
             if torch.is_tensor(inst_masks):
                 area = inst_masks.float().sum(dim=1).detach().cpu().numpy()
@@ -1568,7 +1457,7 @@ class SEGA3DReasoningDataset(BaseDataset):
 
         area_score = area[cand_idx] / (area[cand_idx].max() + 1e-6)
 
-        # 再加一个“别太偏场景边缘”的中心性
+        # Favor candidates near the scene center.
         if xyz_middle is not None:
             scene_center = xyz_middle.mean(axis=0)
             dist = np.linalg.norm(bbox[cand_idx, :3] - scene_center[None, :], axis=1)
@@ -1576,15 +1465,15 @@ class SEGA3DReasoningDataset(BaseDataset):
         else:
             dist_score = np.ones_like(area_score)
 
-        # 面积优先，中心性次之
+        # Give size more weight than centrality.
         score = 0.7 * area_score + 0.3 * dist_score
         best_idx = cand_idx[int(score.argmax())]
 
         return torch.from_numpy(bbox[best_idx]).float(), float(score.max())
     def load_instmeta(self, filename: str):
-        """
-        读取离线 instance 文件，返回 (inst2p_offsets, inst2p_indices, inst_bbox, inst_sem_mode)
-        兼容 dict 或 tuple/list
+        """Read instance offsets, point indices, boxes and dominant classes.
+
+        Accept a dictionary or a positional tuple or list.
         """
         meta = torch.load(filename, map_location="cpu")
 
@@ -1594,7 +1483,6 @@ class SEGA3DReasoningDataset(BaseDataset):
             inst_bbox = meta.get("inst_bbox", None)
             inst_sem_mode = meta.get("inst_sem_mode", None)
         elif isinstance(meta, (list, tuple)):
-            # 你如果存成 tuple，就按你实际顺序写，这里给一个常见顺序：
             # (inst2p_offsets, inst2p_indices, inst_bbox, inst_sem_mode)
             inst2p_offsets, inst2p_indices = meta[0], meta[1]
             inst_bbox = meta[2] if len(meta) > 2 else None
@@ -1602,7 +1490,6 @@ class SEGA3DReasoningDataset(BaseDataset):
         else:
             raise TypeError(f"Unrecognized instmeta format: {type(meta)} in {filename}")
 
-        # 统一成 torch tensor
         if not torch.is_tensor(inst2p_offsets):
             inst2p_offsets = torch.as_tensor(inst2p_offsets, dtype=torch.long)
         else:
@@ -1626,47 +1513,38 @@ class SEGA3DReasoningDataset(BaseDataset):
         return inst2p_offsets, inst2p_indices, inst_bbox, inst_sem_mode
 
     def load_pointcept_instmeta(self, filename, xyz_coords):
+        """Load Pointcept predictions and compute boxes from the original [N, 3] coordinates.
+
+        Return dense masks so a point can belong to multiple instances.
         """
-        读取 Pointcept 生成的 .pt 预测文件，并适配分割输入格式。
-        注意：预测结果是重叠的，所以不能生成 inst2p_offsets (CSR)，
-        而是直接返回 masks 和 现场计算 bbox。
-        
-        Args:
-            filename: .pt 文件路径
-            xyz_coords: 对应的原始点云坐标 [N, 3]，用于计算 bbox
-        """
-        # 1. 加载数据 (CPU)
         data = torch.load(filename, map_location="cpu")
         
-        # 2. 提取基础数据
-        # feat: [N, C] (Backbone 特征)
-        # 这里的 feat 已经是 float16 了，转回 float32 方便计算
+        # Backbone features [N, C]
+        # Convert stored features to float32 for computation.
         feat = data['feat'].float() if data['feat'] is not None else None
         
-        # pred_masks: [M, N] (Bool or Logits) -> 预测的实例掩码
+        # Instance masks [M, N]
         pred_masks = data['pred_masks']
         if torch.is_tensor(pred_masks):
-            pred_masks = pred_masks.bool() # 确保是布尔值
+            pred_masks = pred_masks.bool()
         else:
             pred_masks = torch.from_numpy(pred_masks).bool()
 
-        # pred_classes: [M] -> 语义类别
+        # Semantic class IDs [M]
         inst_sem_mode = data['pred_classes']
         if not torch.is_tensor(inst_sem_mode):
             inst_sem_mode = torch.from_numpy(inst_sem_mode).long()
         
-        # pred_scores: [M] -> 置信度 (可按置信度过滤低分 proposal)
+        # Confidence scores [M]
         inst_scores = data['pred_scores']
         if not torch.is_tensor(inst_scores):
             inst_scores = torch.from_numpy(inst_scores).float()
 
-        # 3. [关键] 现场计算 BBox (inst_bbox_full)
-        # 因为预测结果里没存 BBox，我们需要用 Mask + XYZ 算出来
+        # Derive each bounding box from the points in its predicted mask.
         # pred_masks: [M, N], xyz: [N, 3]
         num_inst = pred_masks.shape[0]
         inst_bbox = torch.zeros((num_inst, 6), dtype=torch.float32)
         
-        # 确保 xyz 是 tensor
         if not torch.is_tensor(xyz_coords):
             xyz_t = torch.from_numpy(xyz_coords).float()
         else:
@@ -1683,18 +1561,13 @@ class SEGA3DReasoningDataset(BaseDataset):
                 inst_bbox[i, :3] = center
                 inst_bbox[i, 3:] = size
             else:
-                # 空实例（虽然不该发生），设为 0
+                # Empty masks retain a zero box.
                 pass
 
-        # 4. 关于 CSR (Offsets/Indices) 的处理
-        # 警告：由于预测是重叠的，我们无法生成标准的 inst2p_offsets。
-        # 如果你的下游模型强依赖 offsets，这里会出问题。
-        # offsets 用于 Mask Pooling。
-        # 这里我们将 offsets 设为 None，强迫下游逻辑改用 Mask 矩阵。
+        # Keep overlapping predictions as dense masks.
         inst2p_offsets = None 
         inst2p_indices = None
 
-        # 返回字典以便扩展
         return {
             "feat": feat,
             "inst_masks_full": pred_masks,  # [M, N]
@@ -1704,43 +1577,18 @@ class SEGA3DReasoningDataset(BaseDataset):
         }
 
     def pointcept_mask_to_csr(self, pred_masks, num_points):
-        """
-        将 [M, N] 的预测 Mask 转换为 CSR 格式 (offsets, indices)。
-        策略：Hard Assignment (硬分配)。如果一个点属于多个实例，
-        为了适配 CSR，我们这里简化处理：
-        1. 简单的 argmax (每个点只属于一个实例) -> 容易丢失重叠信息
-        2. 或者：既然 forward 里是用 CSR 来 pooling 特征，
-           我们可以只保留置信度高的点。
-        
-        为了跑通你的 forward，这里采用 "转成 instance_label" 的策略。
-        """
+        """Convert [M, N] masks to CSR offsets and indices, preserving overlaps."""
         # pred_masks: [M, N] (Bool or 0/1)
         M, N = pred_masks.shape
         
-        # 构造一个空的 instance_label, 初始化为 -1
         inst_label = np.full((N,), -1, dtype=np.int64)
-        
-        # 将 Mask 转为 Label
-        # 如果有重叠，后面的覆盖前面的 (或者你可以按 score 排序后覆盖)
-        # 假设 pred_masks 已经按 score 从低到高排好序了，或者我们只取 argmax
-        
-        # 方法 A: 逐个覆盖 (简单)
-        # valid_mask_indices = np.nonzero(pred_masks)
-        # inst_label[valid_mask_indices[1]] = valid_mask_indices[0] # [1]是点索引, [0]是实例ID
-        
-        # 方法 B: Argmax (更严谨一点，但还是互斥)
-        # 这种方法假设这一层是互斥的。PointGroup 结果往往重叠较多。
-        # 如果你的 forward 必须用 scatter_mean (CSR)，那只能接受互斥。
-        
-        # 让我们用更暴力的 list 方式构建 indices，允许重叠！
-        # 既然 offsets 定义的是 "实例 i 拥有哪些点"，那完全可以重叠！
-        # 只要 indices 的总长度 > N 没关系！
+
+        # A point can appear in the index lists of multiple instances.
         
         indices_list = []
         offsets = [0]
         
         for i in range(M):
-            # 找到属于实例 i 的所有点索引
             pts_idx = np.nonzero(pred_masks[i])[0]
             indices_list.append(pts_idx)
             offsets.append(offsets[-1] + len(pts_idx))
@@ -1750,9 +1598,7 @@ class SEGA3DReasoningDataset(BaseDataset):
         
         return offsets, indices
 
-    # =================================================================
-    # [新增工具 1] 将重叠 Mask 转换为 CSR 格式 (允许重复索引)
-    # =================================================================
+    # Encode overlapping masks as CSR with repeated point indices.
     
     def _build_scannet_sem_gt(self, semantic_label, superpoint_aug, object_id):
         semantic_label_t = torch.from_numpy(semantic_label).long()
@@ -1783,7 +1629,7 @@ class SEGA3DReasoningDataset(BaseDataset):
             cls_i = int(np.bincount(s).argmax())
             inst_class_ids[i] = cls_i
 
-            # 只要这个实例的主语义类别等于 object_id，就算正样本
+            # Match instances by their dominant semantic class.
             if cls_i == int(object_id):
                 inst_ref_labels[i] = 1.0
 
@@ -1798,9 +1644,9 @@ class SEGA3DReasoningDataset(BaseDataset):
 
         inter = np.logical_and(final_masks, sem_gt_mask_np[None, :]).sum(axis=1)
         pred_area = final_masks.sum(axis=1)
-        cover = inter / (pred_area + 1e-6)   # proposal 有多少比例落在 semantic GT 里
+        cover = inter / (pred_area + 1e-6)  # Fraction of the proposal inside the semantic target mask
 
-        # 多个 proposal 都可以是正样本
+        # Multiple proposals may qualify as positives.
         pos_mask = cover > 0.5
         if pos_mask.any():
             inst_ref_labels[pos_mask] = 1.0
@@ -1812,18 +1658,15 @@ class SEGA3DReasoningDataset(BaseDataset):
 
         return inst_ref_labels, float(cover.max())
     def mask_to_csr_overlapping(self, masks, num_points):
-        """
-        输入: masks [M, N] (Bool or 0/1, CPU numpy)
-        输出: offsets [M+1], indices [Sum_of_valid_points]
-        说明: 即使点被多个实例共享，scatter_mean 也能正常工作。
+        """Encode M point masks as M + 1 offsets and a flat array of point indices.
+
+        Shared points appear in the index range of each matching instance.
         """
         indices_list = []
         offsets = [0]
         
         M = masks.shape[0]
         for i in range(M):
-            # 找到第 i 个实例包含的所有点索引
-            # masks[i] 是一个布尔数组
             pts_idx = np.nonzero(masks[i])[0] 
             indices_list.append(pts_idx)
             offsets.append(offsets[-1] + len(pts_idx))
@@ -1836,32 +1679,10 @@ class SEGA3DReasoningDataset(BaseDataset):
         offsets = np.array(offsets, dtype=np.int64)
         return offsets, indices
 
-    '''
-    # =====================================================================
-    # [工具 2] 现场计算 BBox (因为预测结果里没有存 BBox)
-    # =====================================================================
-    def compute_bbox_from_mask(self, masks, xyz):
-        """
-        输入: masks [M, N], xyz [N, 3]
-        输出: bbox [M, 6]
-        """
-        M = masks.shape[0]
-        bbox = np.zeros((M, 6), dtype=np.float32)
-        for i in range(M):
-            pts_idx = np.nonzero(masks[i])[0]
-            if len(pts_idx) > 0:
-                pts = xyz[pts_idx] 
-                mn = pts.min(axis=0)
-                mx = pts.max(axis=0)
-                bbox[i, :3] = mn
-                bbox[i, 3:] = mx
-        return bbox
-    '''
     def compute_bbox_from_mask(self, masks: np.ndarray, xyz: np.ndarray) -> np.ndarray:
-        """
-        masks: [M, N] bool/0-1
-        xyz:   [N, 3] (必须与 coord_float 同坐标系)
-        return: [M, 6] = [cx, cy, cz, sx, sy, sz]
+        """Compute [cx, cy, cz, sx, sy, sz] for each mask in the coord_float frame.
+
+        The masks have shape [M, N] and the coordinates have shape [N, 3].
         """
         M = masks.shape[0]
         bbox = np.zeros((M, 6), dtype=np.float32)
@@ -1877,14 +1698,8 @@ class SEGA3DReasoningDataset(BaseDataset):
             bbox[i, :3] = center
             bbox[i, 3:] = size
         return bbox
-    # =====================================================================
-    # [工具 3] GT 模式下的 CSR 索引重映射 (Remap)
-    # =====================================================================
     def remap_csr_indices(self, offsets_orig, indices_orig, orig2new_map):
-        """
-        将全量点云的 CSR 映射到 Crop 后的点云 CSR
-        """
-        # 转 CPU 计算
+        """Remap full-scene CSR point indices to the cropped point cloud."""
         offsets_orig = offsets_orig.cpu().numpy()
         indices_orig = indices_orig.cpu().numpy()
         orig2new_map = orig2new_map.cpu().numpy()
@@ -1895,11 +1710,11 @@ class SEGA3DReasoningDataset(BaseDataset):
         
         for i in range(I):
             s, e = offsets_orig[i], offsets_orig[i+1]
-            pts = indices_orig[s:e] # 原始点索引
+            pts = indices_orig[s:e]  # Original point indices
             
-            # 1. 过滤掉被 Crop 删除的点 (在 map 中为 -1 的)
+            # A mapping of -1 marks points removed by cropping.
             valid_pts = pts[(pts >= 0) & (pts < len(orig2new_map))]
-            new_pts_idx = orig2new_map[valid_pts] # 获取新索引
+            new_pts_idx = orig2new_map[valid_pts]
             new_pts_idx = new_pts_idx[new_pts_idx >= 0]
             
             new_indices_list.append(new_pts_idx)
@@ -1922,7 +1737,7 @@ class SEGA3DReasoningDataset(BaseDataset):
         gt_region: np.ndarray,    # [N] bool/0-1
         max_pts: int = 20000,
     ):
-        # 只在服务器保存图：用 Agg 后端
+        # Use a noninteractive backend for rendering on headless machines.
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
@@ -1943,25 +1758,25 @@ class SEGA3DReasoningDataset(BaseDataset):
         pos_frac = float(gt_region.mean())
         obj_frac = float(gt_obj.mean())
 
-        # 三类：背景0 / region-only1 / obj2（obj 优先）
+        # Draw object points over region points and the background.
         cls = np.zeros(xyz.shape[0], dtype=np.int32)
         cls[gt_region] = 1
         cls[gt_obj] = 2
 
-        # 三个投影：XY / XZ / YZ
+        # XY, XZ and YZ projections
         proj = [("XY", 0, 1), ("XZ", 0, 2), ("YZ", 1, 2)]
         fig, axes = plt.subplots(1, 3, figsize=(18, 6))
 
         for ax, (name, a, b) in zip(axes, proj):
-            # 背景（很淡）
+            # Background
             m0 = (cls == 0)
             ax.scatter(xyz[m0, a], xyz[m0, b], s=1, alpha=0.03)
 
-            # region-only（中等淡）
+            # Region outside the object
             m1 = (cls == 1)
             ax.scatter(xyz[m1, a], xyz[m1, b], s=2, alpha=0.15)
 
-            # obj（最明显）
+            # Target object
             m2 = (cls == 2)
             ax.scatter(xyz[m2, a], xyz[m2, b], s=3, alpha=0.9)
 
@@ -1993,15 +1808,13 @@ class SEGA3DReasoningDataset(BaseDataset):
         obj_mask: np.ndarray,     # [N] bool numpy (gt_pmask)
         min_c: np.ndarray,        # [3]
         max_c: np.ndarray,        # [3]
-        frac_min: float = 0.05,   # region 至少占 5% 点
-        frac_max: float = 0.60,   # region 最多占 60% 点
+        frac_min: float = 0.05,  # Minimum fraction of scene points
+        frac_max: float = 0.60,  # Maximum fraction of scene points
         expand_init: float = 0.25,
         max_iter: int = 8,
-        hard_max: float = 0.85,   # 仍然太大就退化成 obj
+        hard_max: float = 0.85,  # Fall back to the object mask if the region is too large.
     ) -> np.ndarray:
-        """
-        用“扩张 bbox”的方式构造 region GT，并自适应控制 region 占比，避免 region_pos≈1 或 ≈0。
-        """
+        """Expand the target box adaptively to control the fraction of points in the region."""
         assert xyz_middle.ndim == 2 and xyz_middle.shape[1] == 3
         assert obj_mask.ndim == 1 and obj_mask.shape[0] == xyz_middle.shape[0]
 
@@ -2017,7 +1830,7 @@ class SEGA3DReasoningDataset(BaseDataset):
             hi = max_c + expand * size
             region = np.all((xyz_middle >= lo) & (xyz_middle <= hi), axis=1)
 
-            # 保证目标点一定为正（不会 miss_obj）
+            # Always include all target points.
             region = np.logical_or(region, obj_mask)
 
             frac = float(region.mean())
@@ -2028,7 +1841,7 @@ class SEGA3DReasoningDataset(BaseDataset):
             else:
                 break
 
-        # 兜底：若目标本身太大导致 region 仍然接近全场景，则退化为 obj（至少给 LOC 提供区分度）
+        # Use the object mask if the region covers too much of the scene.
         if frac is not None and frac > hard_max:
             region = obj_mask.copy()
 
@@ -2043,18 +1856,10 @@ class SEGA3DReasoningDataset(BaseDataset):
         pos_iou_thr: float = 0.25,
         weak_iou_thr: float = 0.10,
     ):
-        """
-        给 ScanNet semantic candidates 打标签。
+        """Label ScanNet candidates by matching their class to the target class.
 
-        当前数据流里：
-        - final_masks: 每个出现过的 semantic class 对应一个 candidate mask
-        - final_classes: 每个 candidate 的 semantic class id
-        - sem_gt_mask_np: semantic GT mask（由 semantic_label == object_id 构造）
-        - object_id: 当前样本目标的 semantic class id
-
-        返回：
-        - inst_ref_labels: [M] float32，候选正负标签
-        - target_quality: float，最佳同类候选和 semantic GT 的 IoU
+        Return the reference labels and the best IoU of a matching candidate
+        against the semantic ground-truth mask.
         """
         num_pred = int(final_masks.shape[0])
         inst_ref_labels = torch.zeros(num_pred, dtype=torch.float32)
@@ -2070,7 +1875,7 @@ class SEGA3DReasoningDataset(BaseDataset):
         final_classes = final_classes.astype(np.int64)
         sem_gt_mask_np = sem_gt_mask_np.astype(np.bool_)
 
-        # 1) 先只保留语义类别匹配的候选
+        # Match candidates by semantic class.
         class_match = (final_classes == int(object_id))
         if not class_match.any():
             return inst_ref_labels, 0.0
@@ -2078,7 +1883,7 @@ class SEGA3DReasoningDataset(BaseDataset):
         match_indices = np.nonzero(class_match)[0]
         match_masks = final_masks[match_indices]   # [K, N]
 
-        # 2) 用 IoU 衡量 candidate 与 semantic GT 的质量
+        # Measure each match against the semantic ground truth.
         inter = np.logical_and(match_masks, sem_gt_mask_np[None, :]).sum(axis=1)
         union = np.logical_or(match_masks, sem_gt_mask_np[None, :]).sum(axis=1)
         ious = inter / (union + 1e-6)
@@ -2087,9 +1892,8 @@ class SEGA3DReasoningDataset(BaseDataset):
         best_idx = int(match_indices[best_local])
         best_iou = float(ious[best_local])
 
-        # 3) 打正样本
-        #    - 若有多个同类 candidate 都足够好，就都可为正
-        #    - 否则给最佳候选一个弱正，避免全 0
+        # Keep all matches above the threshold.
+        # If none qualify, use the best match as a weak positive.
         strong_pos = (ious >= pos_iou_thr)
         if strong_pos.any():
             pos_global = match_indices[strong_pos]

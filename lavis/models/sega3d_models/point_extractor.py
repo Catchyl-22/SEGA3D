@@ -76,12 +76,11 @@ class PointExtractor(nn.Module):
         batch_size = len(batch_offsets) - 1
         voxel_feats = pointgroup_ops.voxelization(feats, v2p_map)
         x = spconv.SparseConvTensor(voxel_feats, voxel_coords.int(), spatial_shape, batch_size)
-        # 在 x = self.input_conv(x) 之前
+        # Check sparse features and indices before the first convolution.
         if torch.isnan(x.features).any() or torch.isinf(x.features).any():
-            print("发现 NaN/Inf 特征！")
+            print("Detected NaN or Inf in sparse features.")
         if (x.indices < 0).any():
-            print("发现负数索引！")
-        # 检查是否有样本的点数为 0
+            print("Detected negative sparse indices.")
         x = self.input_conv(x)
         x, _ = self.unet(x)
         x = self.output_layer(x)

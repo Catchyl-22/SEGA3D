@@ -62,7 +62,6 @@ class RunnerBase:
 
         self.start_epoch = 0
 
-        # self.setup_seeds()
         self.setup_output_dir()
         logging.info(f"[RUNNER-DEBUG] __file__ = {__file__}")
         logging.info(f"[RUNNER-DEBUG] job_id = {self.job_id}")
@@ -102,7 +101,6 @@ class RunnerBase:
 
     @property
     def optimizer(self):
-        # TODO make optimizer class and configurations
         if self._optimizer is None:
             num_parameters = 0
             p_wd, p_non_wd = [], []
@@ -138,8 +136,6 @@ class RunnerBase:
 
         if amp:
             if self._scaler is None:
-                ##cyl fix this
-                #self._scaler = torch.cuda.amp.GradScaler()
                 self._scaler = torch.cuda.amp.GradScaler(enabled=False)
 
         return self._scaler
@@ -152,11 +148,8 @@ class RunnerBase:
         if self._lr_sched is None:
             lr_sched_cls = registry.get_lr_scheduler_class(self.config.run_cfg.lr_sched)
 
-            # max_epoch = self.config.run_cfg.max_epoch
             max_epoch = self.max_epoch
-            # min_lr = self.config.run_cfg.min_lr
             min_lr = self.min_lr
-            # init_lr = self.config.run_cfg.init_lr
             init_lr = self.init_lr
 
             # optional parameters
@@ -195,7 +188,7 @@ class RunnerBase:
             dict: {split_name: (tuples of) dataloader}
         """
         if self._dataloaders is None:
-            # reoganize datasets by split and concatenate/chain if necessary
+            # Group datasets by split before concatenating or chaining them.
             dataset_ratios = self.config.run_cfg.get("train_dataset_ratios", None)
 
             # concatenate map-style datasets and chain wds.DataPipe datasets separately
@@ -368,7 +361,7 @@ class RunnerBase:
                 train_stats = self.train_epoch(cur_epoch)
                 self.log_stats(split_name="train", stats=train_stats)
 
-            # 2) validation phase: only every val_interval epochs
+            # Evaluate configured validation splits.
             did_validate = False
             print(len(self.valid_splits))
             if len(self.valid_splits) > 0 :
@@ -385,7 +378,7 @@ class RunnerBase:
                             f"{self.monitor_metric} = {cur_metric:.4f}, "
                             f"best = {best_metric:.4f}"
                         )
-                        # 3) update best checkpoint according to val mIoU
+                        # Select the checkpoint using the monitored validation metric.
                         if cur_metric > best_metric:
                             best_metric = cur_metric
                             best_epoch = cur_epoch
@@ -396,14 +389,14 @@ class RunnerBase:
                                 f"{self.monitor_metric} = {best_metric:.4f}"
                             )
 
-                            # 这里是你要求的：best刷新时，顺便记录test结果
-                            # 注意：这会在训练期间看test set，论文最终结果不建议这样报
+                            # Validation determines the best checkpoint. If test splits are configured,
+                            # evaluate them during training for logging only.
                             best_test_logs = None
                             if len(self.test_splits) > 0:
                                 logging.info("Running test for the new best checkpoint (for record only).")
                                 best_test_logs = self.evaluate(
                                     cur_epoch=cur_epoch,
-                                    skip_reload=True,   # 直接用当前模型，不重新加载
+                                    skip_reload=True,  # Evaluate the current weights.
                                 )
 
                                 if best_test_logs is not None:
@@ -482,8 +475,6 @@ class RunnerBase:
         data_loader = self.dataloaders.get(split_name, None)
         assert data_loader, "data_loader for split {} is None.".format(split_name)
 
-        # TODO In validation, you need to compute loss as well as metrics
-        # TODO consider moving to model.before_evaluation()
         model = self.unwrap_dist_model(self.model)
         if not skip_reload and cur_epoch == "best":
             model = self._reload_best_model(model)
@@ -532,7 +523,7 @@ class RunnerBase:
                         batch_size=bsz,
                         num_workers=num_workers,
                         pin_memory=True,
-                        persistent_workers=True,      # 让进程在 Epoch 之间不销毁，解决 NFS 报错的核心！
+                        persistent_workers=True,  # Keep data loader workers alive between epochs.
                     )
                 )
             else:
@@ -626,7 +617,7 @@ class RunnerBase:
             logging.info(f"[SAVE-DEBUG] target={save_to}")
             logging.info(f"[SAVE-DEBUG] output_dir_exists={os.path.isdir(self.output_dir)}")
 
-            # 先写一个文本探针，验证目录是否真能写
+            # Check write access before saving the checkpoint.
             probe_path = save_to + ".probe.txt"
             with open(probe_path, "w", encoding="utf-8") as f:
                 f.write(f"probe epoch={cur_epoch+1}, best={is_best}\n")
@@ -717,23 +708,21 @@ class RunnerBase:
 
     @property
     def monitor_metric(self):
-        # 你这里默认按 mIoU 选 best
         return self.config.run_cfg.get("monitor_metric", "mIoU")
 
 
     def _should_save_regular_ckpt(self, cur_epoch):
-        # 第10/20/30/...个epoch保存，最后一个epoch也保存一次
+        # Save at the configured interval and at the final epoch.
         return ((cur_epoch + 1) % self.save_interval == 0) or (cur_epoch == self.max_epoch - 1)
 
     def _get_monitor_value(self, val_log):
         if val_log is None:
             return None
 
-        # 优先用你指定的 monitor_metric
         if self.monitor_metric in val_log:
             return float(val_log[self.monitor_metric])
 
-        # 兼容一些项目里喜欢用 agg_metrics
+        # Accept aggregate metrics from tasks that report a single score.
         if "agg_metrics" in val_log:
             return float(val_log["agg_metrics"])
 

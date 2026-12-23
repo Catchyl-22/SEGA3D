@@ -6,7 +6,6 @@ import math
 class MaskDecoder(nn.Module):
     def __init__(
         self,
-        #decoder=None,
         d_text=512,
         num_layer=6,
         d_model=256,
@@ -207,9 +206,8 @@ class Fourier3DPositionalEncoding(nn.Module):
     def __init__(self, d_model):
         super().__init__()
         self.d_model = d_model
-        # 3 个坐标轴，每个轴分配 d_model // 3 的维度
+        # Allocate an equal number of channels to each axis.
         self.dim_per_axis = d_model // 3
-        # 频率分布
         freqs = torch.exp(torch.arange(0, self.dim_per_axis, 2, dtype=torch.float32) * -(math.log(10000.0) / self.dim_per_axis))
         self.register_buffer("freqs", freqs)
 
@@ -217,25 +215,18 @@ class Fourier3DPositionalEncoding(nn.Module):
         # xyz: [B, I, 3]
         B, I, _ = xyz.shape
         pe = []
-        for i in range(3): # 对 x, y, z 分别编码
+        for i in range(3):  # Encode each axis separately.
             pos = xyz[..., i].unsqueeze(-1) # [B, I, 1]
             args = pos * self.freqs # [B, I, dim_per_axis // 2]
             pe.append(torch.sin(args))
             pe.append(torch.cos(args))
         
         pe_tensor = torch.cat(pe, dim=-1) # [B, I, dim_per_axis * 3]
-        # 如果 d_model 不能被 3 整除，补齐维度
+        # Pad the remaining channels when d_model is not divisible by three.
         pad_dim = self.d_model - pe_tensor.shape[-1]
         if pad_dim > 0:
             pe_tensor = F.pad(pe_tensor, (0, pad_dim))
         return pe_tensor
-
-# ==============================================================================
-# 改动点 1: 新增 GeometrySelfAttention
-# 以前你用的是 pytorch 原生的 nn.MultiheadAttention，它不支持传入几何 Bias。
-# 现在我们需要自己写 Attention 逻辑来注入位置信息。
-# ==============================================================================
-
 
 class CrossAttentionLayer(nn.Module):
 
@@ -270,7 +261,6 @@ class CrossAttentionLayer(nn.Module):
             output, output_weight = self.attn(query, k, v, key_padding_mask=batch_mask, attn_mask=attn_mask)  # (1, 100, d_model)
         else:
             output, output_weight = self.attn(query, k, v, key_padding_mask=batch_mask)
-        # 在 CrossAttentionLayer.forward 末尾替换
         output = self.dropout(output)
         output = self.norm(output + query)
         return output, output_weight
@@ -286,11 +276,10 @@ class GeometrySelfAttention(nn.Module):
         self.k_proj = nn.Linear(d_model, d_model)
         self.v_proj = nn.Linear(d_model, d_model)
         
-        # [升级] 几何感知 MLP: 
-        # 输入: 3(xyz) + 1(dist) + 2(sin/cos azimuth) = 6维
+        # Each pair contributes an offset, distance, direction and two azimuth components.
         self.geo_mlp = nn.Sequential(
             nn.Linear(9, 64), 
-            nn.LayerNorm(64),  # <--- 稳定特征分布的核心，防止 Bias 乱飘
+            nn.LayerNorm(64),
             nn.ReLU(inplace=True),
             nn.Linear(64, 64),
             nn.ReLU(inplace=True),
@@ -311,29 +300,25 @@ class GeometrySelfAttention(nn.Module):
         
         attn_weights = (q @ k.transpose(-2, -1)) * self.scale
         
-        # 2. [关键] 计算相对几何特征 (加入方位角)
+        # Compute pairwise geometry between instance centers.
         c_i = inst_centers.unsqueeze(2)
         c_j = inst_centers.unsqueeze(1)
         rel_pos = c_i - c_j  # [B, I, I, 3]
         
         dist = torch.sqrt((rel_pos ** 2).sum(dim=-1, keepdim=True) + 1e-6)
         
-        # 计算水平方位角 (Azimuth) -> 解决左右不分
+        # Encode the horizontal angle to distinguish left from right.
         # atan2(y, x) -> [-pi, pi]
         azimuth = torch.atan2(rel_pos[..., 1], rel_pos[..., 0]).unsqueeze(-1)
         azi_sin = torch.sin(azimuth)
         azi_cos = torch.cos(azimuth)
         
-        # 拼接 6 维几何特征
-        # 在计算 azimuth 之前，加一行方向向量：
         direction = rel_pos / dist 
 
-        # 拼接时把 direction 加进去，变成 9 维：
         geo_input = torch.cat([rel_pos, dist, direction, azi_sin, azi_cos], dim=-1)
-        # 计算 Bias
         geo_bias = self.geo_mlp(geo_input).permute(0, 3, 1, 2) # [B, H, I, I]
         
-        # 注入 Attention
+        # Add a separate geometric bias to each attention head.
         attn_weights = attn_weights + geo_bias
         
         if padding_mask is not None:
@@ -350,17 +335,13 @@ class GeometryAwareInstSelector(nn.Module):
     def __init__(self, d_txt, d_inst, d_model=256, nhead=8, num_layer=3, max_num_inst=200):
         super().__init__()
         self.d_model = d_model
-        # =====================================================================
-        # [方案二：Learnable Token Pooling] 替代粗暴的 Mean Pooling
-        # =====================================================================
-        # 1. 声明一个可学习的 CLS Token 参数
+        # Pool point features using a learned query.
         self.cls_token = nn.Parameter(torch.randn(1, 1, d_inst))
         
-        # 2. 用于从 32 个点中提取特征的 Cross-Attention
+        # Cross-attention from the learned query to instance points
         self.pool_attn = nn.MultiheadAttention(embed_dim=d_inst, num_heads=8, batch_first=True)
         self.pool_norm1 = nn.LayerNorm(d_inst)
         
-        # 3. 提取后的 FFN 消化层
         self.pool_ffn = nn.Sequential(
             nn.Linear(d_inst, d_inst * 2),
             nn.GELU(),
@@ -368,32 +349,23 @@ class GeometryAwareInstSelector(nn.Module):
         )
         self.pool_norm2 = nn.LayerNorm(d_inst)
         
-        # =====================================================================
-        # Stage 1: Path A (Semantic Scout) - 语义侦察兵
-        # =====================================================================
-        # 只负责看 [SEG] 特征，找“是什么”
-        self.scout_txt_proj = nn.Linear(d_txt, d_model, bias=False)  # 注意这里输入是 d_txt (不是2倍)
+        # Score semantic compatibility using the [SEG] features.
+        self.scout_txt_proj = nn.Linear(d_txt, d_model, bias=False)
         self.scout_inst_proj = nn.Linear(d_inst, d_model, bias=False)
         self.scout_scale = 1.0 / math.sqrt(d_model)
         
-        # =====================================================================
-        # Bridge: 将 A 的分数注入 B
-        # =====================================================================
-        # 把 A 算出来的 scalar score 映射成 vector，作为 B 的先验提示
+        # Embed the semantic score as a prior for spatial refinement.
         self.score_encoder = nn.Sequential(
             nn.Linear(1, d_model // 2),
             nn.ReLU(),
             nn.Linear(d_model // 2, d_model)
         )
 
-        # =====================================================================
-        # Stage 2: Path B (Spatial Refiner) - 空间精修师
-        # =====================================================================
-        # 只负责看 [LOC] 特征，找“在哪里”
+        # Refine the score using the [LOC] features.
         self.refine_loc_proj = nn.Sequential(nn.Linear(d_txt, d_model), nn.LayerNorm(d_model), nn.ReLU())
         self.refine_inst_proj = nn.Sequential(nn.Linear(d_inst, d_model), nn.LayerNorm(d_model))
         
-        # 绝对坐标编码 (给 B 开天眼，让它知道绝对位置)
+        # Encode absolute position.
         self.center_proj = nn.Sequential(nn.Linear(3, d_model), nn.LayerNorm(d_model), nn.ReLU())
         self.bbox_proj = nn.Sequential(nn.Linear(6, d_model), nn.LayerNorm(d_model), nn.ReLU())
         
@@ -405,7 +377,7 @@ class GeometryAwareInstSelector(nn.Module):
                 'ffn': FFN(d_model, 1024)
             }))
 
-        # 最终打分头：只预测残差 (Correction)
+        # Predict a correction to the semantic score.
         self.correction_head = nn.Sequential(
             nn.Linear(d_model, d_model), nn.ReLU(), nn.Linear(d_model, 1)
         )
@@ -416,15 +388,14 @@ class GeometryAwareInstSelector(nn.Module):
         B, I = inst_tokens.shape[:2]
         device = inst_tokens.device
 
-        # 数据准备
         seg = seg_features.squeeze(1)  # [B, D_txt]
         loc = loc_features.squeeze(1)  # [B, D_txt]
 
-        # ================== 实例特征池化 ==================
+        # Pool point features for each instance.
         if inst_tokens.dim() == 4:
             B, I, K, D = inst_tokens.shape
 
-            # 统一的 mask 准备（True 表示 padding 点）
+            # True marks a padded point.
             if inst_atts_fine is not None and inst_atts_fine.dim() == 3:
                 mask = (inst_atts_fine == 0)  # [B, I, K]
             else:
@@ -437,7 +408,7 @@ class GeometryAwareInstSelector(nn.Module):
                 cls_queries = self.cls_token.expand(B * I, -1, -1)  # [B*I, 1, D]
                 key_padding_mask = mask.view(B * I, K)              # [B*I, K]
 
-                # 防止全被 mask 导致 NaN（关键保护）
+                # Avoid fully masked attention rows.
                 all_masked = key_padding_mask.all(dim=1)
                 key_padding_mask[all_masked, 0] = False
 
@@ -447,7 +418,6 @@ class GeometryAwareInstSelector(nn.Module):
                     value=x_flat,
                     key_padding_mask=key_padding_mask
                 )
-                # 注意：原代码中重复了一行，这里只保留一次
 
                 pooled = self.pool_norm1(cls_queries + attn_out)
                 pooled = self.pool_norm2(pooled + self.pool_ffn(pooled))
@@ -455,11 +425,11 @@ class GeometryAwareInstSelector(nn.Module):
 
             else:
                 # ---------- Max Pooling ----------
-                # 将 padding 点的特征置为 -inf，确保它们不会影响 max 结果
+                # Exclude padding from max pooling.
                 masked_features = inst_tokens.masked_fill(mask.unsqueeze(-1), float('-inf'))
                 inst_pooled, _ = masked_features.max(dim=2)  # [B, I, D]
 
-                # 安全处理：如果某个物体的所有点都是 padding，max 结果全为 -inf，将其替换为 0 向量
+                # All-padding instances would otherwise retain negative infinity.
                 all_padding = mask.all(dim=2)  # [B, I]
                 inst_pooled = torch.where(all_padding.unsqueeze(-1),
                                         torch.zeros_like(inst_pooled),
@@ -467,38 +437,30 @@ class GeometryAwareInstSelector(nn.Module):
         else:
             inst_pooled = inst_tokens
 
-        # ================== 后续步骤完全不变 ==================
-        # Step 1: Semantic Scouting
+        # Score semantic matches.
         s_txt = self.scout_txt_proj(seg)          # [B, D]
         s_inst = self.scout_inst_proj(inst_pooled) # [B, I, D]
         base_logits = (s_inst * s_txt.unsqueeze(1)).sum(dim=-1) * self.scout_scale
         base_logits = base_logits * 30.0
 
-        # Step 2: Priority Injection
-        #prior_feat = self.score_encoder(base_logits.unsqueeze(-1))  # [B, I, D]
+        # Incorporate the semantic score into the spatial features.
         prior_feat = self.score_encoder(base_logits.detach().unsqueeze(-1))
 
-
-        #pos = self.inst_pos_embed(torch.arange(I, device=device).unsqueeze(0).expand(B, -1))
-
-        # =====================================================================
-        # Step 3: Spatial Refining (引入 Dense Text)
-        # =====================================================================
+        # Refine spatial features using token-level text embeddings.
         if dense_text_feats is not None:
             # [B, L_text, D_txt] -> [B, L_text, D_model]
             t_loc_seq = self.refine_loc_proj(dense_text_feats)
             loc_bias = self.refine_loc_proj(loc).unsqueeze(1)    # [B,1,d_model]
             t_loc_seq = t_loc_seq + loc_bias  
-            # PyTorch 的 key_padding_mask: True 表示屏蔽该词 (把 0 变成 True)
+            # PyTorch expects True for tokens to ignore.
             key_padding_mask = (text_mask == 0) 
         else:
-            # 防御性兼容：如果没有传密集特征，退化为单 Token
+            # Use a single token when dense text features are unavailable.
             t_loc_seq = self.refine_loc_proj(loc).unsqueeze(1) 
             key_padding_mask = None
 
         t_inst = self.refine_inst_proj(inst_pooled)  # [B, I, D]
-        #abs_pos = self.center_proj(inst_centers)  # [B, I, D]
-        # 🚀 [防精度爆炸补丁]：强行把输入转成和投影层权重一模一样的数据类型！
+        # Match the projection weights' dtype.
         target_dtype = next(self.bbox_proj.parameters()).dtype
         inst_bboxes = inst_bboxes.to(target_dtype)
 
@@ -508,11 +470,10 @@ class GeometryAwareInstSelector(nn.Module):
         padding_mask = (inst_atts == 0)
 
         for layer in self.layers:
-            # 1. SA: 3D 看 3D
+            # Self-attention across 3D instances
             x = layer['sa'](x, inst_centers=inst_centers, padding_mask=padding_mask)
             
-            # 2. CA: 3D 看 全局文本 (调用你修好 Bug 的 CrossAttentionLayer)
-            # 注意参数对应关系：source(Key/Value) = t_loc_seq, query = x
+            # Instance queries attend to text keys and values.
             x, _ = layer['ca'](
                 source=t_loc_seq, 
                 query=x, 
@@ -527,7 +488,6 @@ class GeometryAwareInstSelector(nn.Module):
         final_logits = base_logits + 2 * correction_logits
         final_logits = final_logits.masked_fill(padding_mask, -1e9)
 
-        # 替换 txt_feats 那行
         if text_mask is not None:
             w = text_mask.float().unsqueeze(-1)              # [B, L, 1]
             denom = w.sum(dim=1, keepdim=True).clamp(min=1.0)
@@ -542,6 +502,4 @@ class GeometryAwareInstSelector(nn.Module):
             "base_logits": base_logits,
             "corr_logits": correction_logits
         }
-
-
 

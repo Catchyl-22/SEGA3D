@@ -494,17 +494,17 @@ class SEGA3DT5(BaseModel):
                 loss = outputs.loss + 2.0 * loss_sem + 2.0 * loss_final + 2.0 * loss_cl + 0.1 * loss_orth + 1.0 * loss_refine + 2.0 * loss_loopback + 2.0 * loss_bbox + 2.0 * loss_spatial_aux + self.loc_region_loss_weight * loss_loc_region
                 if self._is_master() and self.global_step % 100 == 0:
                     with torch.no_grad():
-                        print(f'\n[DEBUG Step {self.global_step}] Check Performance >>>>>>>>>>>>>>>>')
-                        print('  📊 [Loss Breakdown]:')
+                        print(f'\n[DEBUG Step {self.global_step}] Training metrics')
+                        print('  [Loss Breakdown]:')
                         print(f'    - Sem (2.0)     : {loss_sem.item():.4f}')
                         print(f'    - Final (2.0)   : {loss_final.item():.4f}')
                         print(f'    - CL (2.0)      : {loss_cl.item():.4f}')
                         print(f'    - Orth (0.1)    : {loss_orth.item():.4f}')
-                        print(f'    - Refine (2.0)  : {loss_refine.item():.4f}  <-- 决定 mIoU 上限的核心')
+                        print(f'    - Refine        : {loss_refine.item():.4f}')
                         print(f'    - Loopback (2.0): {loss_loopback.item():.4f}')
-                        print(f'    - BBox (5.0)    : {loss_bbox.item():.4f}  <-- 盯住它是不是远大于 Refine')
-                        print(f'    - LocRegion(1.0): {loss_loc_region.item():.4f}')
-                        print(f'    👉 Total Loss   : {loss.item():.4f}')
+                        print(f'    - BBox          : {loss_bbox.item():.4f}')
+                        print(f'    - LocRegion     : {loss_loc_region.item():.4f}')
+                        print(f'    Total Loss   : {loss.item():.4f}')
                         probs = torch.softmax(inst_logits_masked.float(), dim=1)
                         pred_ids = probs.argmax(dim=1)
                         valid_mask = target_indices != -100
@@ -512,28 +512,28 @@ class SEGA3DT5(BaseModel):
                         if num_valid > 0:
                             correct_count = (pred_ids[valid_mask] == target_indices[valid_mask]).sum().item()
                             batch_acc = correct_count / num_valid
-                            print(f'\n  🎯 Batch Acc  : {batch_acc:.2%} ({correct_count}/{num_valid})')
+                            print(f'\n  Batch Acc  : {batch_acc:.2%} ({correct_count}/{num_valid})')
                         else:
-                            print(f'\n  ⚠️ Batch Acc  : N/A (No valid GT in this batch)')
+                            print(f'\n  Batch Acc  : N/A (No valid GT in this batch)')
                         if 'train_iou_list' in locals() and len(train_iou_list) > 0:
                             mean_iou = sum(train_iou_list) / len(train_iou_list)
                             mean_pred_iou = sum(pred_iou_list) / len(pred_iou_list)
-                            print(f'  😇 Oracle mIoU  : {mean_iou:.2%} (上限能力: 如果全选对能考多少分)')
-                            print(f'  🏆 True mIoU    : {mean_pred_iou:.2%} (真实成绩: 包含选错框的综合得分)')
+                            print(f'  Oracle mIoU  : {mean_iou:.2%}')
+                            print(f'  True mIoU    : {mean_pred_iou:.2%}')
                         else:
-                            print(f'  🧩 Train mIoU   : N/A (No valid masks computed in this batch)')
-                        print(f'  🚪 Position Gate Alpha: {self.pos_alpha.item():.4f}')
+                            print(f'  Train mIoU   : N/A (No valid masks computed in this batch)')
+                        print(f'  Position Gate Alpha: {self.pos_alpha.item():.4f}')
                         unique_preds = torch.unique(pred_ids)
                         n_unique = len(unique_preds)
-                        print(f'  🔍 Unique Preds: {n_unique}/{B} (Diversity Check)')
+                        print(f'  Unique Preds: {n_unique}/{B} (Diversity Check)')
                         if n_unique == 1 and B > 1:
-                            print('  🔴 [WARNING] MODEL COLLAPSED! Outputting same ID!')
+                            print('  [WARNING] All predictions have the same ID.')
                         print('<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<\n')
                 return {'loss': loss}
         except Exception as e:
             import traceback
             traceback.print_exc()
-            print(f'🔥 Crash at global_step {self.global_step}, saving batch...')
+            print(f'Error at global_step {self.global_step}')
             raise e
 
     def predict_seg(self, samples, num_beams=5, inference_method='generate', max_len=200, min_len=1, num_ans_candidates=128, answer_list=None, prompt='', length_penalty=-1, repetition_penalty=1.0, **kwargs):
@@ -737,10 +737,7 @@ class SEGA3DT5(BaseModel):
                 pred_point_masks.append(mask_b)
 
             def _batch_field_to_list(samples, key, B, default):
-                """
-                从 samples 里安全取 batch 字段。
-                如果字段不存在，返回默认值列表，并标记 ok=False。
-                """
+                """Read a batch field and return default values with a false status if absent."""
                 if key not in samples:
                     return ([default for _ in range(B)], False)
                 v = samples[key]
@@ -919,10 +916,7 @@ class SEGA3DT5(BaseModel):
         return (self.fusion_norm(pc_embeds + self.pos_alpha * bbox_features), padded_bbox)
 
     def _extract_pyramid_features(self, p_feats_raw, xyz, point_offsets, inst_tokens_pool, inst_atts, inst_bbox_list, B, device, is_training):
-        """
-        QFormer 主输入:
-        region tokens + instance tokens
-        """
+        """Combine region tokens and instance tokens for the Q-Former."""
         pyramid_feats_list = []
         pyramid_bbox_list = []
         pyramid_len_list = []
@@ -1054,7 +1048,7 @@ class SEGA3DT5(BaseModel):
         filtered_state_dict = {}
         for k, v in state_dict.items():
             if k in model_state_dict and model_state_dict[k].shape != v.shape:
-                print(f'⚠️ [跳过加载] 形状不匹配 {k}: Checkpoint={v.shape}, Model={model_state_dict[k].shape}')
+                print(f'[WARNING] Skipping mismatched tensor {k}: Checkpoint={v.shape}, Model={model_state_dict[k].shape}')
                 continue
             filtered_state_dict[k] = v
         msg = self.load_state_dict(filtered_state_dict, strict=False)
@@ -1138,17 +1132,10 @@ class SEGA3DT5(BaseModel):
         return out
 
     def _build_region_tokens_voxel(self, p_feats_b, xyz_b, target_tokens=2048, grid_candidates=None):
-        """
-        轻量版 region tokenizer（方案A）:
-        1) voxel/partition 分区
-        2) 直接 scatter_mean 得到 region feat / center
-        3) 用 scatter_min / scatter_max 得到 region bbox
-        4) 若 region 太多，再对 region center 做 FPS 截断
+        """Pool point features and coordinates into voxel regions.
 
-        核心目的：
-        - 保留很多 region token
-        - 避免逐 region 的 Python for-loop 和 local MLP
-        - 采用实例内特征平均池化
+        Compute region bounds with scatter reductions. If the number of regions
+        exceeds the token budget, subsample centers by farthest point sampling.
         """
         N_b = int(xyz_b.shape[0])
         C = int(p_feats_b.shape[-1])
@@ -1255,12 +1242,7 @@ class SEGA3DT5(BaseModel):
         return (patch_feats, patch_centers, patch_bbox, knn_idx_ref)
 
     def _compute_loc_patch_prior_local(self, loc_feat, cand_feat, cand_bbox, cand_center, patch_feats, patch_centers, patch_bboxes, patch_knn_idx, valid_idx, N_scene):
-        """
-        输出:
-            region_logits_local: [N_local]
-        说明:
-            不做全场景 mask，只对当前 candidate 的 local window 产出 coarse prior
-        """
+        """Compute one coarse prior logit per point in the candidate's local window."""
         cand_center_safe = cand_bbox[:3]
         cand_size_safe = cand_bbox[3:6].clamp(min=0.05)
         cand_bbox_safe = torch.cat([cand_center_safe, cand_size_safe], dim=0)
