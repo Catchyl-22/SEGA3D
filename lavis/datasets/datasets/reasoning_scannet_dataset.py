@@ -8,6 +8,7 @@
 import os
 import re
 import json
+import warnings
 import torch
 import numpy as np
 import os.path as osp
@@ -523,7 +524,7 @@ class SEGA3DReasoningDataset(BaseDataset):
         
         # Select the source of instance masks.
         use_prediction_global = getattr(self, "use_prediction", False)
-        pred_filename = os.path.join(self.pred_root, f"{scan_id}_pred.npy") if use_prediction_global else None
+        pred_filename = os.path.join(self.pred_root, f"{scan_id}_pred.npy")
         mode_switch = "gt"
 
         if use_prediction_global and os.path.exists(pred_filename):
@@ -538,6 +539,13 @@ class SEGA3DReasoningDataset(BaseDataset):
                 mode_switch = "pred"
         else:
             mode_switch = "gt"
+            if ann_type == "scannet":
+                action = f"Generate predictions at {pred_filename}" if use_prediction_global else "Enable prediction loading"
+                warnings.warn(
+                    f"ScanNet {self.prefix} scene {scan_id}: falling back to ground-truth (GT) "
+                    f"instance candidates. {action} and rerun for predicted-only results.",
+                    RuntimeWarning,
+                )
 
         is_pred_mode = (ann_type == "scannet") and (mode_switch == "pred")
 

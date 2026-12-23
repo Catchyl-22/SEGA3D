@@ -981,7 +981,9 @@ class SEGA3DT5(BaseModel):
                 if I_b > 0:
                     probs_b = probs[b, :I_b]
 
-                    # Select the highest-scoring candidate.
+                    # A larger K can improve recall for distinct object masks, but may add
+                    # distractors when masks span several disconnected objects.
+                    # nv3 fixes K=1 and returns the top mask without refinement or reranking.
                     top1_idx = int(probs_b.argmax().item())
                     best_score = float(probs_b[top1_idx].item())
 
